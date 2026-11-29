@@ -1823,18 +1823,35 @@ def batch_capacity(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int | None) -
         if profile is not None and abs(ram_mb - profile.expected_ram_mib) > profile.expected_ram_mib * 0.05:
             findings.append(f"batch profile declares ram_mb={profile.expected_ram_mib} but the box has {ram_mb} MiB")
         ceiling = int(ram_mb * (1 - float(spec["reserve_fraction"]))) * MIB
-        headroom = ceiling - snapshot.known_application_bytes
-        charge = snapshot.batch_application_charge_bytes
-        if charge is not None:
-            headroom = min(headroom, ram_mb * MIB - charge)
-        if required is not None and required > headroom:
-            findings.append(
-                f"timer-job caps total {required / MIB:g} MiB against at most "
-                f"{headroom / MIB:g} MiB of application headroom"
-            )
-        if charge is None or snapshot.findings:
-            headroom = None
+        if snapshot.admission_working_set_bytes is None:
+            findings.append("two complete admission samples are required to verify timer-job headroom")
+        else:
+            available: list[int] = []
+            for cut in snapshot.admission_cuts:
+                if cut.application_charge_bytes is None:
+                    findings.append("application memory.current is unknown; cannot verify timer-job headroom")
+                    break
+                # The reserve uses the inclusive anon+swap cut. The legacy
+                # raw-charge check uses application memory.current and measured
+                # process-free leaf charges, excluding other services' file cache.
+                available.append(min(ceiling - sum(cut.working_sets.values()),
+                                     ram_mb * MIB - cut.application_charge_bytes - cut.retained_leaf_bytes))
+            if len(available) == len(snapshot.admission_cuts):
+                headroom = min(available)
+                if required is not None and required > headroom:
+                    findings.append(
+                        f"timer-job caps total {required / MIB:g} MiB against at most "
+                        f"{headroom / MIB:g} MiB of application headroom ({required - headroom} bytes short)"
+                    )
     return BatchCapacity(reserved, required, headroom, findings)
+
+
+def _steady_state_finding(snapshot: Snapshot, limit: int) -> str | None:
+    if any(sum(cut.working_sets.values()) > limit for cut in snapshot.admission_cuts):
+        return f"steady-state working set exceeds {limit / MIB:g} MiB (T1-8)"
+    if snapshot.admission_working_set_bytes is None:
+        return "two complete admission samples are required to evaluate steady state (T1-8)"
+    return None
 
 
 def admission_findings(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int) -> list[str]:
@@ -1847,41 +1864,39 @@ def admission_findings(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int) -> l
     ceiling = int(ram_mb * (1 - float(spec["reserve_fraction"]))) * MIB
     cap_limit = int(ceiling * float(spec["max_overcommit_ratio"]))
     steady_limit = int(ram_mb * MIB * float(spec["max_steady_state_fraction"]))
-    if snapshot.known_application_bytes > steady_limit:
-        reports.append(f"steady-state working set exceeds {steady_limit / MIB:g} MiB (T1-8)")
+    if finding := _steady_state_finding(snapshot, steady_limit):
+        reports.append(finding)
 
-    class_caps: dict[str, int] = {"services": 0, "timer_jobs": 0}
-    for section, declarations in (("services", spec["services"]), ("timer_jobs", spec.get("timer_jobs") or [])):
-        if section == "timer_jobs" and has_profile:
-            continue  # Profile accounting also checks every independently declared timer limit.
-        for declaration in declarations:
-            unit = declaration["unit"]
-            observed = snapshot.observation(unit)
-            proposed = parse_bytes(declaration["memory_max"])
-            if observed is None or observed.memory_max is None:
-                if observed is None or observed.state != "declared-off":
-                    reports.append(f"{unit}: live capacity cap is unknown")
-                cap = proposed
-            else:
-                cap = max(proposed, parse_bytes(observed.memory_max))
-            class_caps[section] += cap
+    service_caps = 0
+    for declaration in spec["services"]:
+        unit = declaration["unit"]
+        observed = snapshot.observation(unit)
+        proposed = parse_bytes(declaration["memory_max"])
+        if observed is None or observed.memory_max is None:
+            if observed is None or observed.state != "declared-off":
+                reports.append(f"{unit}: live capacity cap is unknown")
+            cap = proposed
+        else:
+            cap = max(proposed, parse_bytes(observed.memory_max))
+        service_caps += cap
     retained = sum(
         parse_bytes(row.memory_max) for row in snapshot.rows.values()
         if row.classification == "paused-application" and row.memory_max is not None
     )
-    if class_caps["services"] + retained > cap_limit:
+    if service_caps + retained > cap_limit:
         reports.append(f"aggregated application and retained resume caps exceed {cap_limit / MIB:g} MiB (T1-1)")
-    if has_profile:
+    if has_profile or spec.get("timer_jobs"):
         reports.extend(batch_capacity(spec, snapshot, ram_mb).findings)
-    elif class_caps["timer_jobs"] + snapshot.known_application_bytes > ceiling:
-        reports.append("timer-job peaks exceed the headroom remaining after the application working set")
     return list(dict.fromkeys(reports))
 
 
 def memory_sample(spec: MemoryBudget, snapshot: Snapshot, meminfo: pathlib.Path) -> dict[str, object]:
-    """Versioned additive payload consumed by the existing journal/S3 publisher."""
-    total = snapshot.application_bytes
+    """Record v3 totals from the highest full cut, retaining per-unit observations."""
+    selected = snapshot.highest_admission_cut
+    total = sum(selected.working_sets.values()) if selected is not None else None
     findings = list(snapshot.findings)
+    if total is None and not findings:
+        findings.append("missing complete admission samples")
     ram = None
     line = None
     fraction = None
@@ -1896,35 +1911,42 @@ def memory_sample(spec: MemoryBudget, snapshot: Snapshot, meminfo: pathlib.Path)
     rows = snapshot.rows
     application_units = {svc["unit"]: snapshot.observation(svc["unit"]) for svc in spec["services"]}
     application_units.update({unit: row for unit, row in rows.items() if row.classification == "paused-application"})
+    admission = list(snapshot.admission_findings)
+    if line is not None and (finding := _steady_state_finding(snapshot, line)):
+        admission.append(finding)
     sample: dict[str, object] = {
-        "schema_version": 2,
-        "ts": snapshot.timestamp,
+        "schema_version": 3,
+        "ts": selected.finished_at if selected is not None else snapshot.timestamp,
         "total_mib": None if total is None else total // MIB,
         "known_application_mib": snapshot.known_application_bytes // MIB,
+        "sampled_admission_working_set_bytes": total,
+        "admission_cuts": [asdict(cut) for cut in snapshot.admission_cuts],
         "mem_total_mib": ram,
         "max_steady_state_fraction": fraction,
         "t1_8_line_mib": None if line is None else line // MIB,
         "at_or_over_t1_8": None if line is None or total is None else total >= line,
         "coverage_complete": not findings,
         "findings": findings,
-        "admission_findings": snapshot.admission_findings,
+        "admission_findings": admission,
         "units": {
             unit: None if row is None or row.working_set_bytes is None else row.working_set_bytes // MIB
             for unit, row in sorted(application_units.items())
         },
         "unit_observations": {unit: asdict(row) for unit, row in rows.items()},
     }
-    if snapshot.batch_profile is not None or snapshot.batch_profile_error is not None:
+    has_profile = snapshot.batch_profile is not None or snapshot.batch_profile_error is not None
+    if has_profile or spec.get("timer_jobs"):
         capacity = batch_capacity(spec, snapshot, ram)
-        sample["batch_memory"] = {
-            "expected_ram_mib": snapshot.batch_profile.expected_ram_mib if snapshot.batch_profile else None,
-            "reserved_mib": capacity.reserved_mib,
-            "required_mib": capacity.required_bytes // MIB if capacity.required_bytes is not None else None,
-            "headroom_mib": capacity.headroom_bytes // MIB if capacity.headroom_bytes is not None else None,
-            "groups": {unit: asdict(row) for unit, row in snapshot.batch_groups.items()},
-            "findings": capacity.findings,
-        }
-        sample["admission_findings"] = list(dict.fromkeys(snapshot.admission_findings + capacity.findings))
+        sample["admission_findings"] = list(dict.fromkeys(admission + capacity.findings))
+        if has_profile:
+            sample["batch_memory"] = {
+                "expected_ram_mib": snapshot.batch_profile.expected_ram_mib if snapshot.batch_profile else None,
+                "reserved_mib": capacity.reserved_mib,
+                "required_mib": capacity.required_bytes // MIB if capacity.required_bytes is not None else None,
+                "headroom_mib": capacity.headroom_bytes // MIB if capacity.headroom_bytes is not None else None,
+                "groups": {unit: asdict(row) for unit, row in snapshot.batch_groups.items()},
+                "findings": capacity.findings,
+            }
     return sample
 
 
@@ -2163,6 +2185,7 @@ def check_budget(
     ss_over = False
     ss_mb = 0
     ws_mb = 0
+    sampled = None
     ws_unknown: list[str] = []
     unmeasurable: list[str] = []
     censored: list[str] = []
@@ -2179,9 +2202,12 @@ def check_budget(
         # invariant keys on. budget.yaml's constant was re-derived in the same
         # change (0.60 -> 0.50) so the switch did not loosen the bound.
         assert snapshot is not None
-        known_bytes = snapshot.known_application_bytes
-        ws_mb = known_bytes // MIB
-        ss_over = known_bytes > int(ram_mb * MIB * max_ss)
+        sampled = snapshot.admission_working_set_bytes
+        if sampled is None:
+            breaches.append("two complete admission samples are required to evaluate steady state (T1-8)")
+        else:
+            ws_mb = sampled // MIB
+            ss_over = sampled > int(ram_mb * MIB * max_ss)
         ws_unknown = [unit for unit, row in snapshot.rows.items()
                       if row.classification == "application" and row.working_set_bytes is None]
         for unit in censored:
@@ -2224,18 +2250,12 @@ def check_budget(
     # Installed mode only -- it is measured against the live steady state, and a
     # declared substitute for that is what this file removed on 2026-07-29.
     tj_mb = sum(parse_bytes(t["memory_max"]) for t in timer_jobs) // 1024**2 if timer_jobs else 0
-    tj_headroom_mb = ram_mb - ss_mb if installed else 0
-    tj_over = bool(installed and timer_jobs and tj_mb > tj_headroom_mb)
     capacity: BatchCapacity | None = None
-    if uses_batch_profile:
-        assert snapshot is not None
+    if snapshot is not None and (uses_batch_profile or timer_jobs):
         capacity = batch_capacity(spec, snapshot, ram_mb)
         breaches.extend(message for message in capacity.findings if message not in snapshot.findings)
-        # The same preflight calculation now decides this bound. The old
-        # charge-based ceiling is one of the two constraints it enforces.
-        tj_over = False
 
-    if not args.quiet or over or ss_over or tj_over or breaches or hygiene:
+    if not args.quiet or over or ss_over or breaches or hygiene:
         label = "installed" if installed else "declared"
         print(f"memory budget ({label}): RAM {ram_mb} MB, reserve {reserve:.0%}, "
               f"ceiling {ceiling_mb} MB, max overcommit {max_ratio:.2f}x "
@@ -2260,14 +2280,17 @@ def check_budget(
             # has to say so. `ws_unknown` is the impairment that matters for
             # THIS bound; a censored charge no longer affects it, but it is
             # still carried because the charge line below is still printed.
-            impaired = bool(snapshot.findings or unmeasurable)
+            impaired = bool(snapshot.findings or unmeasurable or sampled is None)
             verdict = "OVER" if ss_over else ("unproven" if impaired else "ok")
             note = (f", {len(ws_unknown)} unit(s) unreadable"
                     if ws_unknown else "")
-            print(f"  {'TOTAL (working set)':<28} {ws_mb:>5} MB  "
-                  f"{ws_mb / ram_mb:.0%} of RAM "
-                  f"({verdict}, limit {max_ss:.0%} — THIS is the bound; "
-                  f"anon + swap{note})")
+            if sampled is None:
+                print("  TOTAL (working set)          unknown (incomplete admission samples)")
+            else:
+                print(f"  {'TOTAL (working set)':<28} {ws_mb:>5} MB  "
+                      f"{ws_mb / ram_mb:.0%} of RAM "
+                      f"({verdict}, limit {max_ss:.0%} — THIS is the bound; "
+                      f"sampled disjoint cgroup anon + swap{note})")
             # The total charge, still measured and still printed. It is what
             # the caps themselves enforce against, so it stays legible — it is
             # simply no longer what the invariant keys on, because it counts
@@ -2278,7 +2301,7 @@ def check_budget(
             # first shipping: charge 1373 MB, working set 1377 MB —
             # `memory.current` does not charge swapped-out pages, so anon +
             # swap can legitimately exceed it on a box that swaps.
-            cache_mb = "unknown" if impaired else str(ss_mb - (ws_mb - swap_total_mb(measured_units))) + " MB"
+            cache_mb = "unknown" if impaired else str(ss_mb - (snapshot.known_application_bytes // MIB - swap_total_mb(measured_units))) + " MB"
             floor_note = " (FLOOR: a censored unit understates it)" if censored else ""
             print(f"  {'TOTAL (charge)':<28} {ss_mb:>5} MB  "
                   f"{ss_mb / ram_mb:.0%} of RAM "
@@ -2288,7 +2311,7 @@ def check_budget(
             print(f"  {'TOTAL (steady state)':<28} {'--':>5}     "
                   f"not evaluable off-box (measured from cgroups by "
                   f"box_health.sh --installed; limit {max_ss:.0%})")
-        if capacity is not None:
+        if uses_batch_profile and capacity is not None:
             assert snapshot is not None
             for unit, group in sorted(snapshot.batch_groups.items()):
                 print(f"  [batch] {unit:<20} {_group_detail(group)}")
@@ -2299,11 +2322,9 @@ def check_budget(
         elif timer_jobs:
             for t in sorted(timer_jobs, key=lambda t: -parse_bytes(t["memory_max"])):
                 print(f"  [timer] {t['unit']:<20} {parse_bytes(t['memory_max']) // 1024**2:>5} MB")
-            if installed:
-                batch_unproven = bool(snapshot.findings or snapshot.admission_findings or unmeasurable)
-                batch_verdict = "OVER" if tj_over else ("unproven" if batch_unproven else "ok")
-                print(f"  {'TOTAL (timer job caps)':<28} {tj_mb:>5} MB  "
-                      f"vs {tj_headroom_mb} MB headroom ({batch_verdict})")
+            if capacity is not None:
+                print(f"  {'TOTAL (timer job caps)':<28} {_optional_mib(capacity.required_bytes)} "
+                      f"vs {_optional_mib(capacity.headroom_bytes)} headroom")
             else:
                 print(f"  {'TOTAL (timer job caps)':<28} {tj_mb:>5} MB  "
                       f"headroom not evaluable off-box")
@@ -2353,14 +2374,6 @@ def check_budget(
               f"E3 -- E3 is sustained MemAvailable < 250 MB and is evaluated "
               f"separately.", file=sys.stderr)
 
-    if tj_over:
-        print(f"BREACH: timer-job caps total {tj_mb} MB against only "
-              f"{tj_headroom_mb} MB of headroom left by the running services. A "
-              f"batch peak that cannot fit in the headroom evicts a user-facing "
-              f"service instead. Either lower a cap against a fresh measurement "
-              f"or move the job to a spot instance or Lambda (policy section 4, "
-              f"batch-job rule).", file=sys.stderr)
-
     # Published AFTER every finding is collected and BEFORE the exit code is
     # chosen, so the console row carries the same verdict the exit code does.
     # Deliberately unconditional on that verdict: a check that publishes only
@@ -2377,13 +2390,9 @@ def check_budget(
             aggregate.append(
                 f"steady-state working set {ws_mb} MB is {ws_mb / ram_mb:.0%} of "
                 f"RAM (limit {max_ss:.0%}, anon + swap)")
-        if tj_over:
-            aggregate.append(
-                f"timer-job caps total {tj_mb} MB against {tj_headroom_mb} MB "
-                f"of headroom")
         emit_headroom_check(
             spec, aggregate, hygiene, dry_run=args.dry_run, pauses=verified_pauses,
-            batch_groups=snapshot.batch_groups if snapshot is not None else None, batch=capacity,
+            batch_groups=snapshot.batch_groups if snapshot is not None else None, batch=capacity if uses_batch_profile else None,
         )
 
     # ── the machine-readable half, for box_health.sh's alert text ───────────
@@ -2398,13 +2407,11 @@ def check_budget(
         verdict_lines.append("aggregate MemoryMax over the ceiling")
     if ss_over:
         verdict_lines.append("steady-state working set over the bound")
-    if tj_over:
-        verdict_lines.append("timer-job caps total over the headroom")
     if verdict_lines:
         print(f"box-health-categories: {category_summary(verdict_lines)}",
               file=sys.stderr)
 
-    if over or ss_over or tj_over or breaches:
+    if over or ss_over or breaches:
         return 1
     return 2 if hygiene else 0
 

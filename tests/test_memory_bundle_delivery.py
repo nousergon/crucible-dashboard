@@ -15,6 +15,9 @@ def test_bundle_only_never_mutates_services(tmp_path, missing):
     if missing:
         (source / "batch_memory.py").unlink()
     bundle = tmp_path / "bundle"
+    publisher = tmp_path / "installed-publisher"
+    publisher.write_text("previous publisher")
+
     sentinel = tmp_path / "service-mutation"
     script = (source / "install-box-health.sh").read_text()
     previous = script
@@ -26,6 +29,8 @@ def test_bundle_only_never_mutates_services(tmp_path, missing):
     previous = script
     script = script.replace('MEMORY_BUNDLE_ROOT="/usr/local/lib/box-health-memory"', f'MEMORY_BUNDLE_ROOT="{bundle}"')
     assert script != previous, "installer test path substitution did not apply"
+    script = script.replace('MEMORY_PUBLISHER="/usr/local/bin/emit_service_memory.sh"',
+                            f'MEMORY_PUBLISHER="{publisher}"')
     # Fail safely at the first non-bundle install; no host paths are touched.
     previous = script
     script = script.replace('install -m 0644 "$REPO_INFRA/workload_pauses.py" /usr/local/bin/workload_pauses.py', f'touch "{sentinel}"; exit 91')
@@ -33,7 +38,11 @@ def test_bundle_only_never_mutates_services(tmp_path, missing):
     runner = tmp_path / "run.sh"
     runner.write_text(script)
     result = subprocess.run(["bash", str(runner), "--memory-bundle-only"], capture_output=True, text=True, env=os.environ.copy())
-    assert not sentinel.exists(), result.stderr
+    assert not sentinel.exists()
+    if missing:
+        assert publisher.read_text() == "previous publisher"
+    else:
+        assert publisher.read_bytes() == (source / "emit_service_memory.sh").read_bytes(), result.stderr
     if missing:
         assert result.returncode != 0
         assert not (bundle / "current").exists()

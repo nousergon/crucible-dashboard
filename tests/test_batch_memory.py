@@ -156,6 +156,7 @@ def cgroup(root, group, *, anon=0, swap=0, charge=None, pids=""):
     directory.mkdir(parents=True, exist_ok=True)
     for name, value in {
         "cgroup.procs": pids,
+        "cgroup.events": f"populated {int(bool(pids))}\n",
         "memory.stat": f"anon {anon * MIB}\n",
         "memory.swap.current": str(swap * MIB),
         "memory.current": str((anon if charge is None else charge) * MIB),
@@ -345,6 +346,68 @@ def test_active_group_must_match_kernel_limits(environment, tmp_path, name, read
     assert any("jobs.slice" in item and name in item for item in snapshot.findings)
 
 
+@pytest.mark.parametrize("name,reading", [
+    ("memory.current", 141 * MIB),
+    ("memory.swap.current", 21 * MIB),
+    ("memory.current", None),
+])
+def test_existing_charge_must_fit_its_own_controller_reservation(environment, tmp_path, name, reading):
+    path = environment[0] / "jobs.slice" / name
+    if reading is None:
+        path.unlink()
+    else:
+        path.write_text(str(reading))
+    snapshot = reconcile(environment, tmp_path)
+    assert snapshot.batch_reserved_mib is None
+    assert any(name in item for item in snapshot.findings)
+
+
+def test_replaced_slice_between_kernel_limits_and_inventory_loses_reservation(environment, tmp_path, monkeypatch):
+    import shutil
+    root = environment[0]
+    actual_scan = memory._unowned_cgroups
+
+    def replace_before_inventory(*args):
+        old = tmp_path / "old-jobs.slice"
+        (root / "jobs.slice").rename(old)
+        shutil.copytree(old, root / "jobs.slice")
+        return actual_scan(*args)
+
+    monkeypatch.setattr(memory, "_unowned_cgroups", replace_before_inventory)
+    snapshot = reconcile(environment, tmp_path)
+    assert snapshot.batch_reserved_mib is None
+    assert any("replaced" in item for item in snapshot.findings)
+
+
+def test_legacy_timer_capacity_uses_same_byte_headroom_in_all_modes(environment, tmp_path, monkeypatch, capsys):
+    import shutil
+    root, services, _ = environment
+    shutil.rmtree(root / "jobs.slice")
+    services["job.service"] = service("job.service", slice_unit="system.slice")
+    services["app.service"] = replace(services["app.service"], memory_max=str(140 * MIB))
+    leaf = cgroup(root, "/retained.slice")
+    (leaf / "memory.swap.current").write_text(str(100 * MIB + 1))
+    args = systemd_double(tmp_path, environment, monkeypatch)
+    (tmp_path / "profile.json").unlink()
+    spec = {**SPEC, "timer_jobs": [{"unit": "job.service", "memory_high": "125M", "memory_max": "235M"}]}
+    services["job.service"] = replace(services["job.service"], memory_max=str(235 * MIB))
+    (tmp_path / "budget.yaml").write_text(yaml.safe_dump(spec))
+    props = {"MemoryHigh": str(100 * MIB), "MemoryMax": str(140 * MIB),
+             "ActiveEnterTimestampMonotonic": "0", "ActiveState": "active"}
+    monkeypatch.setattr(budget, "systemd_show", lambda _unit, prop: props[prop])
+    monkeypatch.setattr(budget, "update_peak_marks", lambda *a: None)
+    monkeypatch.setattr(budget, "_DROPIN_ROOT", tmp_path / "dropins")
+    for mode in ("--preflight", "--sample", "--installed"):
+        monkeypatch.setattr("sys.argv", [*args, mode])
+        result = budget.main()
+        output = capsys.readouterr()
+        if mode == "--sample":
+            assert any("timer-job caps total" in f for f in json.loads(output.out)["admission_findings"])
+        else:
+            assert result == 1
+            assert "timer-job caps total" in output.err
+
+
 def test_loaded_inactive_slice_can_reserve_its_bound_between_runs(environment, tmp_path):
     root, services, _ = environment
     import shutil
@@ -355,6 +418,48 @@ def test_loaded_inactive_slice_can_reserve_its_bound_between_runs(environment, t
     )
     assert not snapshot.findings
     assert budget.memory_sample(SPEC, snapshot, environment[2])["batch_memory"]["reserved_mib"] == 160
+
+
+def test_retained_swap_consumes_batch_headroom_to_the_byte(environment, tmp_path):
+    root, _, meminfo = environment
+    leaf = cgroup(root, "/retained.slice")
+    # 425 MiB reserve-adjusted ceiling less 90 MiB application and 160 MiB batch.
+    (leaf / "memory.swap.current").write_text(str(175 * MIB + 4096))
+    snapshot = reconcile(environment, tmp_path)
+    assert not snapshot.findings
+    assert snapshot.batch_reserved_mib == 160
+    assert budget.batch_capacity(SPEC, snapshot, 500).headroom_bytes == 160 * MIB - 4096
+    assert any("headroom" in item for item in budget.admission_findings(SPEC, snapshot, 500))
+    sample = budget.memory_sample(SPEC, snapshot, meminfo)
+    assert sample["sampled_admission_working_set_bytes"] == 265 * MIB + 4096
+    assert any("T1-8" in item for item in sample["admission_findings"])
+
+
+def test_unbounded_outer_sample_includes_retained_charge_once_and_excludes_platform_file_cache(
+    environment, tmp_path,
+):
+    root, services, meminfo = environment
+    system_slice = cgroup(root, "/system.slice", anon=100, swap=5, charge=450)
+    (root / "app.service").rename(system_slice / "app.service")
+    services["app.service"] = replace(services["app.service"], group="/system.slice/app.service")
+    snapshot = reconcile(environment, tmp_path)
+    assert not budget.admission_findings(SPEC, snapshot, 500)
+    sample = budget.memory_sample(SPEC, snapshot, meminfo)
+    assert sample["schema_version"] == 3
+    assert sample["known_application_mib"] == 90
+    assert sample["total_mib"] == 105
+    assert sample["batch_memory"]["headroom_mib"] == 320
+    assert all(cut["working_sets"] == {"/system.slice": 105 * MIB} for cut in sample["admission_cuts"])
+
+
+def test_retained_charge_also_reduces_the_raw_charge_headroom(environment, tmp_path):
+    root, _, _ = environment
+    (root / "app.service/memory.current").write_text(str(300 * MIB))
+    leaf = cgroup(root, "/retained.slice")
+    (leaf / "memory.swap.current").write_text(str(40 * MIB + 4096))
+    snapshot = reconcile(environment, tmp_path)
+    assert budget.batch_capacity(SPEC, snapshot, 500).headroom_bytes == 160 * MIB - 4096
+    assert any("headroom" in item for item in budget.admission_findings(SPEC, snapshot, 500))
 
 
 def test_group_owns_retained_charge_but_direct_processes_remain_unowned(environment, tmp_path):

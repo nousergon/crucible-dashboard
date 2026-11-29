@@ -130,13 +130,14 @@ record["instance_id"] = sys.argv[1]
 print(json.dumps(record, separators=(",", ":")))
 total = record["total_mib"]
 publish = total is not None and record["at_or_over_t1_8"] is not False
-print(total if publish else "-", int(record["coverage_complete"]), record["ts"][:10])
+print(total if publish else "-", int(record["coverage_complete"]), record["ts"])
 ' "$INSTANCE_ID" <<< "$SAMPLE"); then
     echo "emit_service_memory: invalid reconciliation record" >&2
     exit 1
 fi
 RECORD=${EXTRA%%$'\n'*}
-read -r METRIC_MIB COMPLETE DAY <<< "${EXTRA##*$'\n'}"
+read -r METRIC_MIB COMPLETE OBSERVED_AT <<< "${EXTRA##*$'\n'}"
+DAY=${OBSERVED_AT%%T*}
 rc=0
 
 # The journal remains available even when the upload fails.
@@ -155,7 +156,7 @@ fi
 
 if [[ "$METRIC_MIB" != "-" ]]; then
     if ! aws cloudwatch put-metric-data --region "$REGION" --namespace "$NAMESPACE" \
-        --metric-data "MetricName=ServiceMemoryTotalMiB,Value=${METRIC_MIB},Unit=Megabytes,Dimensions=[{Name=InstanceId,Value=${INSTANCE_ID}}]"; then
+        --metric-data "MetricName=ServiceMemoryTotalMiB,Value=${METRIC_MIB},Timestamp=${OBSERVED_AT},Unit=Megabytes,Dimensions=[{Name=InstanceId,Value=${INSTANCE_ID}}]"; then
         echo "emit_service_memory: put-metric-data FAILED for ServiceMemoryTotalMiB" >&2
         rc=1
     fi
