@@ -255,6 +255,12 @@ CURRENT_SHA=$(sudo -u ec2-user git rev-parse HEAD)
 log "repo HEAD -> $CURRENT_SHA"
 log "$(sudo -u ec2-user git log --oneline -1)"
 
+# Publish admission tooling independently of application maintenance. Otherwise
+# a drifted application cap prevents delivery of the checker needed to qualify
+# its repair. This mode cannot restart units, change caps, or arm timers.
+bash "$REPO_DIR/infrastructure/install-box-health.sh" --memory-bundle-only >>"$LOG" 2>&1 \
+    || fail "memory checker bundle publication"
+
 # Capture the maintenance boundary before Python-parity can stop any service.
 # The same set is used for the later application restart and rollback. An
 # inactive or differently capped unit would be an activation, not maintenance.

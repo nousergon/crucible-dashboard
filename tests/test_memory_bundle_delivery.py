@@ -1,0 +1,50 @@
+"""Checker delivery must not depend on admitting an application restart."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+INFRA = Path(__file__).resolve().parents[1] / "infrastructure"
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_bundle_only_never_mutates_services(tmp_path, missing):
+    source = tmp_path / "source"
+    shutil.copytree(INFRA, source)
+    if missing:
+        (source / "batch_memory.py").unlink()
+    bundle = tmp_path / "bundle"
+    sentinel = tmp_path / "service-mutation"
+    script = (source / "install-box-health.sh").read_text()
+    previous = script
+    script = script.replace('if [ "$EUID" -ne 0 ]; then', 'if false; then')
+    assert script != previous, "installer test path substitution did not apply"
+    previous = script
+    script = script.replace('REPO_INFRA="/home/ec2-user/alpha-engine-dashboard/infrastructure"', f'REPO_INFRA="{source}"')
+    assert script != previous, "installer test path substitution did not apply"
+    previous = script
+    script = script.replace('MEMORY_BUNDLE_ROOT="/usr/local/lib/box-health-memory"', f'MEMORY_BUNDLE_ROOT="{bundle}"')
+    assert script != previous, "installer test path substitution did not apply"
+    # Fail safely at the first non-bundle install; no host paths are touched.
+    previous = script
+    script = script.replace('install -m 0644 "$REPO_INFRA/workload_pauses.py" /usr/local/bin/workload_pauses.py', f'touch "{sentinel}"; exit 91')
+    assert script != previous, "installer test path substitution did not apply"
+    runner = tmp_path / "run.sh"
+    runner.write_text(script)
+    result = subprocess.run(["bash", str(runner), "--memory-bundle-only"], capture_output=True, text=True, env=os.environ.copy())
+    assert not sentinel.exists(), result.stderr
+    if missing:
+        assert result.returncode != 0
+        assert not (bundle / "current").exists()
+        assert not list(bundle.glob("budget.*"))
+    else:
+        assert result.returncode == 0, result.stderr
+        assert (bundle / "current" / "batch_memory.py").read_bytes() == (INFRA / "batch_memory.py").read_bytes()
+
+def test_bundle_delivery_precedes_unchanged_application_gate():
+    script = (INFRA / "deploy-on-merge.sh").read_text()
+    delivery = script.index('install-box-health.sh" --memory-bundle-only')
+    gate = script.index('--maintain-active "${DEPLOY_APPLICATIONS[@]}"')
+    assert delivery < gate
+    assert '|| fail "memory checker bundle publication"' in script[delivery:gate]

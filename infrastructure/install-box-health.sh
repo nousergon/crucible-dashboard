@@ -11,6 +11,12 @@
 
 set -euo pipefail
 
+case "${1:-}" in
+    ""|--memory-bundle-only) ;;
+    *) echo "Usage: $0 [--memory-bundle-only]" >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || { echo "Too many arguments" >&2; exit 2; }
+
 REPO_INFRA="/home/ec2-user/alpha-engine-dashboard/infrastructure"
 SCRIPT_SRC="$REPO_INFRA/box_health.sh"
 SCRIPT_DST="/usr/local/bin/box_health.sh"
@@ -58,6 +64,13 @@ install_memory_budget_bundle() {
     )
 }
 install_memory_budget_bundle
+
+# Updating the admission reader must not require admitting an application.
+# This mode publishes only its atomic input bundle, never service state/caps.
+if [ "${1:-}" = --memory-bundle-only ]; then
+    echo "Published memory checker bundle."
+    exit 0
+fi
 
 # Install the parser and its shell interface before the watchdog that loads them.
 install -m 0644 "$REPO_INFRA/workload_pauses.py" /usr/local/bin/workload_pauses.py
