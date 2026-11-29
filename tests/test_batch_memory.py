@@ -156,6 +156,7 @@ def cgroup(root, group, *, anon=0, swap=0, charge=None, pids=""):
     directory.mkdir(parents=True, exist_ok=True)
     for name, value in {
         "cgroup.procs": pids,
+        "cgroup.events": f"populated {int(bool(pids))}\n",
         "memory.stat": f"anon {anon * MIB}\n",
         "memory.swap.current": str(swap * MIB),
         "memory.current": str((anon if charge is None else charge) * MIB),
@@ -355,6 +356,31 @@ def test_loaded_inactive_slice_can_reserve_its_bound_between_runs(environment, t
     )
     assert not snapshot.findings
     assert budget.memory_sample(SPEC, snapshot, environment[2])["batch_memory"]["reserved_mib"] == 160
+
+
+def test_retained_swap_consumes_batch_headroom_to_the_byte(environment, tmp_path):
+    root, _, meminfo = environment
+    leaf = cgroup(root, "/retained.slice")
+    # 425 MiB reserve-adjusted ceiling less 90 MiB application and 160 MiB batch.
+    (leaf / "memory.swap.current").write_text(str(175 * MIB + 4096))
+    snapshot = reconcile(environment, tmp_path)
+    assert not snapshot.findings
+    assert snapshot.batch_reserved_mib == 160
+    assert budget.batch_capacity(SPEC, snapshot, 500).headroom_bytes == 160 * MIB - 4096
+    assert any("headroom" in item for item in budget.admission_findings(SPEC, snapshot, 500))
+    sample = budget.memory_sample(SPEC, snapshot, meminfo)
+    assert sample["admission_working_set_bound_bytes"] == 265 * MIB + 4096
+    assert any("T1-8" in item for item in sample["admission_findings"])
+
+
+def test_retained_charge_also_reduces_the_raw_charge_headroom(environment, tmp_path):
+    root, _, _ = environment
+    (root / "app.service/memory.current").write_text(str(300 * MIB))
+    leaf = cgroup(root, "/retained.slice")
+    (leaf / "memory.swap.current").write_text(str(40 * MIB + 4096))
+    snapshot = reconcile(environment, tmp_path)
+    assert budget.batch_capacity(SPEC, snapshot, 500).headroom_bytes == 160 * MIB - 4096
+    assert any("headroom" in item for item in budget.admission_findings(SPEC, snapshot, 500))
 
 
 def test_group_owns_retained_charge_but_direct_processes_remain_unowned(environment, tmp_path):

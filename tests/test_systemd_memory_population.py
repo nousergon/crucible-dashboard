@@ -114,14 +114,99 @@ def test_unowned_nested_scope_blocks_admission_without_double_counting(root):
 
 
 
-def test_unowned_slice_local_charge_blocks_admission_without_counting_child_twice(root):
-    cgroup(root, "/slice", anon=400 + 32, processes="")
+def test_interior_charge_is_bounded_without_counting_the_owned_child_twice(root):
+    cgroup(root, "/slice", anon=432, processes="")
     cgroup(root, "/slice/app.service")
     snapshot = memory.reconcile(
         SPEC, {"app.service": service("app.service", "/slice/app.service")}, {}, root
     )
-    assert snapshot.known_application_bytes == 40 * MIB
-    assert snapshot.rows["/slice"].working_set_bytes == 400 * MIB
+    assert snapshot.application_bytes == 40 * MIB
+    assert snapshot.admission_working_set_bytes == 440 * MIB
+    spec = {**SPEC, "ram_mb": 512, "reserve_fraction": 0.15,
+            "max_steady_state_fraction": 0.5, "max_overcommit_ratio": 2.0}
+    assert any("T1-8" in item for item in budget.admission_findings(spec, snapshot, 512))
+
+
+def test_moving_parent_counters_preserve_application_and_empty_leaf_measurements(root, monkeypatch):
+    parent = cgroup(root, "/system.slice", anon=39, swap=0, processes="")
+    cgroup(root, "/system.slice/app.service")
+    empty = cgroup(root, "/system.slice/empty.slice", anon=0, swap=0, processes="", populated=0)
+    (empty / "memory.swap.current").write_text("4096")
+    real_read = memory.read_working_set
+    parent_values = iter(range(39 * MIB, 40 * MIB, 4096))
+
+    def moving(path):
+        return next(parent_values) if path == parent else real_read(path)
+
+    monkeypatch.setattr(memory, "read_working_set", moving)
+    snapshot = memory.reconcile(
+        SPEC, {"app.service": service("app.service", "/system.slice/app.service")}, {}, root
+    )
+    assert not snapshot.findings
+    assert snapshot.application_bytes == 40 * MIB
+    assert snapshot.rows["/system.slice/empty.slice"].working_set_bytes == 4096
+    assert snapshot.admission_working_set_bytes == 40 * MIB + 4096
+
+
+@pytest.mark.parametrize("evidence", ["populated 1", "populated 3", None])
+def test_unowned_leaf_requires_readable_unpopulated_evidence(root, evidence):
+    cgroup(root, "/app.service")
+    leaf = cgroup(root, "/empty.slice", anon=0, swap=0, processes="", populated=0)
+    events = leaf / "cgroup.events"
+    if evidence is None:
+        events.unlink()
+    else:
+        events.write_text(evidence)
+    snapshot = memory.reconcile(SPEC, {"app.service": service("app.service", "/app.service")}, {}, root)
+    assert any("/empty.slice" in item for item in snapshot.findings)
+
+
+def test_parent_is_resampled_after_service_memory_moves(root, monkeypatch):
+    parent = cgroup(root, "/slice", anon=40, swap=0, processes="")
+    app = cgroup(root, "/slice/app.service", anon=40, swap=0)
+    real_read = memory.read_working_set
+
+    def changing(path):
+        if path == app:
+            (parent / "memory.stat").write_text(f"anon {80 * MIB}\n")
+        return real_read(path)
+
+    monkeypatch.setattr(memory, "read_working_set", changing)
+    snapshot = memory.reconcile(SPEC, {"app.service": service("app.service", "/slice/app.service")}, {}, root)
+    assert snapshot.application_bytes == 40 * MIB
+    assert snapshot.admission_working_set_bytes == 80 * MIB
+
+
+def test_manager_scope_may_only_hold_pid_one_through_the_snapshot(root, monkeypatch):
+    scope = cgroup(root, "/init.scope", processes="1")
+    app = cgroup(root, "/app.service")
+    real_read = memory.read_working_set
+
+    def changing(path):
+        if path == app:
+            (scope / "cgroup.procs").write_text("1 999")
+        return real_read(path)
+
+    monkeypatch.setattr(memory, "read_working_set", changing)
+    snapshot = memory.reconcile(SPEC, {"app.service": service("app.service", "/app.service")}, {}, root)
+    assert any("/init.scope" in item for item in snapshot.findings)
+
+
+def test_new_child_during_measurement_invalidates_inventory(root, monkeypatch):
+    parent = cgroup(root, "/slice", processes="")
+    cgroup(root, "/slice/app.service")
+    real_read = memory.read_working_set
+
+    def changing(path):
+        if path == parent:
+            cgroup(root, "/slice/new.scope", processes="333")
+        return real_read(path)
+
+    monkeypatch.setattr(memory, "read_working_set", changing)
+    snapshot = memory.reconcile(
+        SPEC, {"app.service": service("app.service", "/slice/app.service")}, {}, root
+    )
+    assert snapshot.findings
     assert snapshot.application_bytes is None
 
 
