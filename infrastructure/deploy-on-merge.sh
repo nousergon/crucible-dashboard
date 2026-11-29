@@ -708,6 +708,8 @@ if manifest_stale || any_file_state_stale \
     "$BOX_HEALTH_INFRA/workload_pauses.py:/usr/local/bin/workload_pauses.py" \
     "$BOX_HEALTH_INFRA/check_memory_budget.py:$MEMORY_BUNDLE_LIVE/check_memory_budget.py" \
     "$BOX_HEALTH_INFRA/workload_pauses.py:$MEMORY_BUNDLE_LIVE/workload_pauses.py" \
+    "$BOX_HEALTH_INFRA/batch_memory.py:$MEMORY_BUNDLE_LIVE/batch_memory.py" \
+    "$BOX_HEALTH_INFRA/contracts/batch-memory.schema.json:$MEMORY_BUNDLE_LIVE/contracts/batch-memory.schema.json" \
     "$BOX_HEALTH_INFRA/systemd_memory.py:$MEMORY_BUNDLE_LIVE/systemd_memory.py" \
     "$BOX_HEALTH_INFRA/systemd/resource-limits/budget.yaml:$MEMORY_BUNDLE_LIVE/systemd/resource-limits/budget.yaml" \
     "$BOX_HEALTH_INFRA/emit_box_health_hygiene.py:/usr/local/bin/emit_box_health_hygiene.py" \
