@@ -150,20 +150,14 @@ class Snapshot:
 
     @property
     def admission_working_set_bytes(self) -> int:
-        """Conservative anon+swap bound; includes retained charges outside capped batches."""
-        # A parent read already covers its entire subtree. Use the greater of
-        # that reading and the independently sampled children, never their sum.
-        # Keep this bound separate from the measured application-only series.
-        charges = {group: 0 for group in self.subtree_working_sets}
-        for row in self.rows.values():
-            if row.classification in {"application", "retained"} and row.working_set_bytes is not None:
-                if row.control_group is not None:
-                    charges[row.control_group] = row.working_set_bytes
-        for group in sorted(charges, key=lambda path: path.count("/"), reverse=True):
-            parent = group.rpartition("/")[0]
-            amount = max(charges[group], self.subtree_working_sets.get(group, 0))
-            charges[parent] = charges.get(parent, 0) + amount
-        return max(charges.get("", 0), self.known_application_bytes)
+        """Admission allowance for observed samples; transient unsampled peaks are unknown."""
+        # The kernel exposes an inclusive parent counter, without an atomic
+        # local/child decomposition. At each independently sampled child peak
+        # the entire parent reading may be retained. Budget the overlap rather
+        # than subtracting bytes whose simultaneous presence is unproven.
+        retained = sum(row.working_set_bytes for row in self.rows.values()
+                       if row.classification == "retained" and row.working_set_bytes is not None)
+        return self.known_application_bytes + retained + sum(self.subtree_working_sets.values())
 
     @property
     def batch_reserved_mib(self) -> int | None:
@@ -500,7 +494,7 @@ def _paused(
 
 def _slice_path(
     group: BatchGroup, live: Slice | None, root: Path, errors: list[str],
-) -> Path | None:
+) -> tuple[Path, int, int] | None:
     if live is None or live.unit != group.unit or live.load != "loaded" or not live.active:
         errors.append(f"{group.unit}: batch slice identity/state is missing or not loaded")
         return None
@@ -537,35 +531,46 @@ def _slice_path(
         else:
             if actual != wanted:
                 errors.append(f"{group.unit}: kernel {filename} {actual} differs from {wanted} bytes")
+    # Lowering memory.max or memory.swap.max need not reclaim already charged
+    # bytes immediately. Each controller must fit its own reserved share.
+    for filename, maximum in (("memory.current", group.memory_max_mib * MIB),
+                              ("memory.swap.current", group.memory_swap_max_mib * MIB)):
+        try:
+            current = _counter(path / filename)
+        except (OSError, ValueError) as error:
+            errors.append(f"{group.unit}: {filename} unreadable: {error}")
+        else:
+            if current > maximum:
+                errors.append(f"{group.unit}: {filename} {current} exceeds reserved {maximum} bytes")
     try:
         after = path.stat()
         if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
             raise ValueError("cgroup was replaced during limit verification")
     except (OSError, ValueError) as error:
         errors.append(f"{group.unit}: live ControlGroup unreadable: {error}")
-    return path
+    return path, before.st_dev, before.st_ino
 
 
 def _batch_membership(
     profile: BatchProfile, slices: dict[str, Slice], services: dict[str, Service],
     classes: dict[str, tuple[str, str | None]], root: Path, owners: dict[Path, str],
     template_probes: dict[str, str], probe_only: set[str],
-) -> tuple[dict[str, BatchObservation], set[str], set[Path]]:
+) -> tuple[dict[str, BatchObservation], set[str], dict[str, tuple[Path, int, int] | None]]:
     errors: dict[str, list[str]] = {group.unit: [] for group in profile.groups}
     members: dict[str, dict[str, str]] = {group.unit: {} for group in profile.groups}
     paths: dict[str, Path | None] = {}
-    bounded: set[Path] = set()
+    proofs: dict[str, tuple[Path, int, int] | None] = {}
     qualified: set[str] = set()
     for group in profile.groups:
         errors_for_group = errors[group.unit]
-        path = _slice_path(group, slices.get(group.unit), root, errors_for_group)
+        proof = _slice_path(group, slices.get(group.unit), root, errors_for_group)
+        proofs[group.unit] = proof
+        path = proof[0] if proof is not None else None
         paths[group.unit] = path
         if path is not None:
             owner = next((owners[parent] for parent in (path, *path.parents) if parent in owners), None)
             if owner is not None:
                 errors_for_group.append(f"{group.unit}: batch slice ControlGroup conflicts with {owner}")
-            if not errors_for_group:
-                bounded.add(path)
         for name in sorted(group.members & profile.exact_members):
             if name not in services:
                 errors_for_group.append(f"{group.unit}: {name} has no loaded systemd inventory entry")
@@ -635,7 +640,7 @@ def _batch_membership(
             "/" + path.relative_to(root).as_posix() if path is not None else None,
             members[group.unit], group_errors,
         )
-    return observations, qualified, bounded
+    return observations, qualified, proofs
 
 
 def reconcile(
@@ -685,11 +690,12 @@ def reconcile(
 
     batch_groups: dict[str, BatchObservation] = {}
     qualified: set[str] = set()
-    bounded: set[Path] = set()
+    proofs: dict[str, tuple[Path, int, int] | None] = {}
     if profile is not None:
-        batch_groups, qualified, bounded = _batch_membership(
+        batch_groups, qualified, proofs = _batch_membership(
             profile, slices or {}, services, classes, root, owners, template_probes, probes,
         )
+    bounded = {proof[0] for unit, proof in proofs.items() if proof and not batch_groups[unit].findings}
     inventory = _unowned_cgroups(root, set(owners), bounded)
     known_paths = set(owners) | inventory.children.keys()
     mandatory = {unit for unit, (category, _) in classes.items() if category in {"application", "batch"}}
@@ -767,7 +773,7 @@ def reconcile(
         rows[unit] = Observation(category, state, group, working, live_max, reason, service.load)
 
     batch_charge: int | None = None
-    if profile is not None:
+    if profile is not None or spec.get("timer_jobs"):
         batch_charge = 0
         for unit, row in rows.items():
             if row.classification != "application" or row.state == "declared-off":
@@ -787,8 +793,14 @@ def reconcile(
     inventory.verify()
     findings.extend(inventory.findings)
     rows.update(inventory.rows)
-    for unit, observed in batch_groups.items():
+    for group in profile.groups if profile is not None else ():
+        unit = group.unit
+        observed = batch_groups[unit]
         group_errors = list(observed.findings)
+        if not group_errors:
+            final = _slice_path(group, (slices or {}).get(unit), root, group_errors)
+            if final != proofs[unit]:
+                group_errors.append(f"{unit}: batch ControlGroup was replaced or changed during inventory")
         if observed.control_group is not None:
             group_path = cgroup_path(root, observed.control_group)
             if group_path not in inventory.children:

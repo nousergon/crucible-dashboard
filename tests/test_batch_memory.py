@@ -346,6 +346,68 @@ def test_active_group_must_match_kernel_limits(environment, tmp_path, name, read
     assert any("jobs.slice" in item and name in item for item in snapshot.findings)
 
 
+@pytest.mark.parametrize("name,reading", [
+    ("memory.current", 141 * MIB),
+    ("memory.swap.current", 21 * MIB),
+    ("memory.current", None),
+])
+def test_existing_charge_must_fit_its_own_controller_reservation(environment, tmp_path, name, reading):
+    path = environment[0] / "jobs.slice" / name
+    if reading is None:
+        path.unlink()
+    else:
+        path.write_text(str(reading))
+    snapshot = reconcile(environment, tmp_path)
+    assert snapshot.batch_reserved_mib is None
+    assert any(name in item for item in snapshot.findings)
+
+
+def test_replaced_slice_between_kernel_limits_and_inventory_loses_reservation(environment, tmp_path, monkeypatch):
+    import shutil
+    root = environment[0]
+    actual_scan = memory._unowned_cgroups
+
+    def replace_before_inventory(*args):
+        old = tmp_path / "old-jobs.slice"
+        (root / "jobs.slice").rename(old)
+        shutil.copytree(old, root / "jobs.slice")
+        return actual_scan(*args)
+
+    monkeypatch.setattr(memory, "_unowned_cgroups", replace_before_inventory)
+    snapshot = reconcile(environment, tmp_path)
+    assert snapshot.batch_reserved_mib is None
+    assert any("replaced" in item for item in snapshot.findings)
+
+
+def test_legacy_timer_capacity_uses_same_byte_headroom_in_all_modes(environment, tmp_path, monkeypatch, capsys):
+    import shutil
+    root, services, _ = environment
+    shutil.rmtree(root / "jobs.slice")
+    services["job.service"] = service("job.service", slice_unit="system.slice")
+    services["app.service"] = replace(services["app.service"], memory_max=str(140 * MIB))
+    leaf = cgroup(root, "/retained.slice")
+    (leaf / "memory.swap.current").write_text(str(100 * MIB + 1))
+    args = systemd_double(tmp_path, environment, monkeypatch)
+    (tmp_path / "profile.json").unlink()
+    spec = {**SPEC, "timer_jobs": [{"unit": "job.service", "memory_high": "125M", "memory_max": "235M"}]}
+    services["job.service"] = replace(services["job.service"], memory_max=str(235 * MIB))
+    (tmp_path / "budget.yaml").write_text(yaml.safe_dump(spec))
+    props = {"MemoryHigh": str(100 * MIB), "MemoryMax": str(140 * MIB),
+             "ActiveEnterTimestampMonotonic": "0", "ActiveState": "active"}
+    monkeypatch.setattr(budget, "systemd_show", lambda _unit, prop: props[prop])
+    monkeypatch.setattr(budget, "update_peak_marks", lambda *a: None)
+    monkeypatch.setattr(budget, "_DROPIN_ROOT", tmp_path / "dropins")
+    for mode in ("--preflight", "--sample", "--installed"):
+        monkeypatch.setattr("sys.argv", [*args, mode])
+        result = budget.main()
+        output = capsys.readouterr()
+        if mode == "--sample":
+            assert any("timer-job caps total" in f for f in json.loads(output.out)["admission_findings"])
+        else:
+            assert result == 1
+            assert "timer-job caps total" in output.err
+
+
 def test_loaded_inactive_slice_can_reserve_its_bound_between_runs(environment, tmp_path):
     root, services, _ = environment
     import shutil
