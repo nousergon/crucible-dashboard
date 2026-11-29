@@ -121,6 +121,15 @@ class Observation:
 
 
 @dataclass(frozen=True)
+class AdmissionCut:
+    started_at: str
+    finished_at: str
+    working_sets: dict[str, int]
+    application_charge_bytes: int | None
+    retained_leaf_bytes: int
+
+
+@dataclass(frozen=True)
 class Snapshot:
     timestamp: str
     rows: dict[str, Observation]
@@ -131,8 +140,7 @@ class Snapshot:
     batch_profile: BatchProfile | None = None
     batch_profile_error: str | None = None
     batch_groups: dict[str, BatchObservation] = field(default_factory=dict)
-    batch_application_charge_bytes: int | None = None
-    subtree_working_sets: dict[str, int] = field(default_factory=dict)
+    admission_cuts: tuple[AdmissionCut, ...] = ()
 
     def observation(self, name: str) -> Observation | None:
         return self.rows.get(self.aliases.get(name, name))
@@ -149,15 +157,16 @@ class Snapshot:
         return None if self.findings else self.known_application_bytes
 
     @property
-    def admission_working_set_bytes(self) -> int:
-        """Admission allowance for observed samples; transient unsampled peaks are unknown."""
-        # The kernel exposes an inclusive parent counter, without an atomic
-        # local/child decomposition. At each independently sampled child peak
-        # the entire parent reading may be retained. Budget the overlap rather
-        # than subtracting bytes whose simultaneous presence is unproven.
-        retained = sum(row.working_set_bytes for row in self.rows.values()
-                       if row.classification == "retained" and row.working_set_bytes is not None)
-        return self.known_application_bytes + retained + sum(self.subtree_working_sets.values())
+    def highest_admission_cut(self) -> AdmissionCut | None:
+        """Largest observed cut total. The samples do not measure intervening peaks."""
+        if self.findings or len(self.admission_cuts) != 2:
+            return None
+        return max(self.admission_cuts, key=lambda cut: sum(cut.working_sets.values()))
+
+    @property
+    def admission_working_set_bytes(self) -> int | None:
+        cut = self.highest_admission_cut
+        return sum(cut.working_sets.values()) if cut is not None else None
 
     @property
     def batch_reserved_mib(self) -> int | None:
@@ -373,7 +382,7 @@ class _CgroupInventory:
     root: Path
     rows: dict[str, Observation] = field(default_factory=dict)
     findings: list[str] = field(default_factory=list)
-    subtrees: dict[str, int] = field(default_factory=dict)
+    populations: dict[Path, int] = field(default_factory=dict)
     children: dict[Path, dict[Path, int]] = field(default_factory=dict)
     permitted_pids: dict[Path, set[int]] = field(default_factory=dict)
     empty_leaves: set[Path] = field(default_factory=set)
@@ -395,16 +404,41 @@ class _CgroupInventory:
             self.rows[group] = Observation("retained", "observed", group, observed, None,
                                            "unpopulated cgroup retains anonymous or swapped memory")
 
+    def sample(
+        self, outer: set[Path], applications: set[Path], measure_charge: bool,
+    ) -> AdmissionCut | None:
+        """Read each disjoint root once. Per-service working sets are diagnostic."""
+        started = datetime.now(timezone.utc).isoformat()
+        path = self.root
+        try:
+            readings: dict[str, int] = {}
+            for path in sorted(outer):
+                readings[self.group(path)] = read_working_set(path)
+            retained = 0
+            for path in sorted(self.empty_leaves):
+                group = self.group(path)
+                value = readings[group] if group in readings else read_working_set(path)
+                self.retained_leaf(path, value)
+                retained += value
+            charge = None
+            if measure_charge:
+                charge = 0
+                for path in sorted(applications):
+                    charge += _counter(path / "memory.current")
+        except (OSError, ValueError) as error:
+            self.record_error(path, error)
+            return None
+        return AdmissionCut(started, datetime.now(timezone.utc).isoformat(), readings, charge, retained)
+
     def verify(self) -> None:
-        # Bracket the service reads with hierarchical readings. Traffic may move
-        # between samples, but the process ownership partition must stay valid.
-        for path, initial in self.children.items():
-            group = self.group(path)
+        for path, population in self.populations.items():
             try:
-                if group in self.subtrees:
-                    self.subtrees[group] = max(self.subtrees[group], read_working_set(path))
-                elif path in self.empty_leaves:
-                    self.retained_leaf(path, read_working_set(path))
+                if _counter(path / "cgroup.events", "populated") != population:
+                    raise ValueError("cgroup population changed during admission samples")
+            except (OSError, ValueError) as error:
+                self.record_error(path, error)
+        for path, initial in self.children.items():
+            try:
                 if path == self.root:
                     _verify_root_processes(_direct_processes(path))
                 elif path in self.permitted_pids and _direct_processes(path) - self.permitted_pids[path]:
@@ -433,8 +467,8 @@ def _unowned_cgroups(root: Path, owners: set[Path], bounded_slices: set[Path]) -
             if group == "/init.scope" and direct == {1} and not children:
                 inventory.permitted_pids[path] = {1}  # the systemd manager itself
                 continue
-            observed = read_working_set(path)
             if direct:
+                observed = read_working_set(path)
                 reason = "unowned cgroup with processes"
                 inventory.rows[group] = Observation("unowned", "observed", group, observed, None, reason)
                 inventory.findings.append(f"{group}: {reason}")
@@ -446,12 +480,17 @@ def _unowned_cgroups(root: Path, owners: set[Path], bounded_slices: set[Path]) -
                 if not any(path in owner.parents for owner in owners):
                     raise ValueError("undeclared cgroup below batch slice")
                 continue  # Membership validation covers the service owners beneath it.
-            if children:
-                inventory.subtrees[group] = observed
-            else:
+            if not children:
                 inventory.empty_leaves.add(path)
-                inventory.retained_leaf(path, observed)
         except (OSError, ValueError, IndexError) as error:
+            inventory.record_error(path, error)
+    for path in sorted((inventory.children.keys() | owners) - {root}):
+        try:
+            value = _counter(path / "cgroup.events", "populated")
+            if value not in {0, 1}:
+                raise ValueError("invalid cgroup population")
+            inventory.populations[path] = value
+        except (OSError, ValueError) as error:
             inventory.record_error(path, error)
     return inventory
 
@@ -697,6 +736,22 @@ def reconcile(
         )
     bounded = {proof[0] for unit, proof in proofs.items() if proof and not batch_groups[unit].findings}
     inventory = _unowned_cgroups(root, set(owners), bounded)
+    applications = {
+        path for path, unit in owners.items()
+        if any(classes.get(alias, ("", None))[0] == "application" for alias in unique[unit].names)
+    }
+    # An ordinary top-level slice includes all its descendants and retained
+    # charges. A service attached directly below root contributes if budgeted
+    # as an application. A separately bounded top-level batch is reserved once.
+    # With a nested batch the outer reading includes its present usage. Keep
+    # that conservative overlap with its future reserve: no local counter
+    # safely separates its unbounded siblings from the parent on this kernel.
+    outer = {
+        child for child in inventory.children.get(root, {})
+        if child in applications or (inventory.permitted_pids.get(child) == set() and child not in bounded)
+    }
+    measure_charge = profile is not None or bool(spec.get("timer_jobs"))
+    first = inventory.sample(outer, applications, measure_charge)
     known_paths = set(owners) | inventory.children.keys()
     mandatory = {unit for unit, (category, _) in classes.items() if category in {"application", "batch"}}
     mandatory.update(unit for unit in pauses if unit.endswith(".service"))
@@ -772,24 +827,7 @@ def reconcile(
                 findings.append(f"{unit}: {reason}")
         rows[unit] = Observation(category, state, group, working, live_max, reason, service.load)
 
-    batch_charge: int | None = None
-    if profile is not None or spec.get("timer_jobs"):
-        batch_charge = 0
-        for unit, row in rows.items():
-            if row.classification != "application" or row.state == "declared-off":
-                continue
-            path = paths.get(unit)
-            if path is None:
-                batch_charge = None
-                continue  # Missing path has a coverage finding from the service scan.
-            try:
-                observed_charge = _counter(path / "memory.current")
-            except (OSError, ValueError) as error:
-                findings.append(f"{unit}: application memory.current unreadable: {error}")
-                batch_charge = None
-            else:
-                if batch_charge is not None:
-                    batch_charge += observed_charge
+    last = inventory.sample(outer, applications, measure_charge)
     inventory.verify()
     findings.extend(inventory.findings)
     rows.update(inventory.rows)
@@ -818,7 +856,7 @@ def reconcile(
     return Snapshot(
         datetime.now(timezone.utc).isoformat(), rows, paths, list(dict.fromkeys(findings)),
         admission_findings, aliases, profile, batch_groups=batch_groups,
-        batch_application_charge_bytes=batch_charge, subtree_working_sets=inventory.subtrees,
+        admission_cuts=tuple(cut for cut in (first, last) if cut is not None),
     )
 
 

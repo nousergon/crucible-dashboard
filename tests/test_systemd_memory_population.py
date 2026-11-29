@@ -114,14 +114,14 @@ def test_unowned_nested_scope_blocks_admission_without_double_counting(root):
 
 
 
-def test_interior_charge_conservatively_includes_possible_overlap(root):
+def test_outer_slice_covers_owned_child_and_residual_once(root):
     cgroup(root, "/slice", anon=432, processes="")
     cgroup(root, "/slice/app.service")
     snapshot = memory.reconcile(
         SPEC, {"app.service": service("app.service", "/slice/app.service")}, {}, root
     )
     assert snapshot.application_bytes == 40 * MIB
-    assert snapshot.admission_working_set_bytes == 480 * MIB
+    assert snapshot.admission_working_set_bytes == 440 * MIB
     spec = {**SPEC, "ram_mb": 512, "reserve_fraction": 0.15,
             "max_steady_state_fraction": 0.5, "max_overcommit_ratio": 2.0}
     assert any("T1-8" in item for item in budget.admission_findings(spec, snapshot, 512))
@@ -145,7 +145,7 @@ def test_moving_parent_counters_preserve_application_and_empty_leaf_measurements
     assert not snapshot.findings
     assert snapshot.application_bytes == 40 * MIB
     assert snapshot.rows["/system.slice/empty.slice"].working_set_bytes == 4096
-    assert snapshot.admission_working_set_bytes == 79 * MIB + 8192
+    assert snapshot.admission_working_set_bytes == 39 * MIB + 4096
 
 
 @pytest.mark.parametrize("evidence", ["populated 1", "populated 3", None])
@@ -174,10 +174,10 @@ def test_parent_is_resampled_after_service_memory_moves(root, monkeypatch):
     monkeypatch.setattr(memory, "read_working_set", changing)
     snapshot = memory.reconcile(SPEC, {"app.service": service("app.service", "/slice/app.service")}, {}, root)
     assert snapshot.application_bytes == 40 * MIB
-    assert snapshot.admission_working_set_bytes == 120 * MIB
+    assert snapshot.admission_working_set_bytes == 80 * MIB
 
 
-def test_parent_reads_can_agree_while_child_peaks_between_them(root, monkeypatch):
+def test_outer_samples_do_not_claim_to_measure_an_intervening_child_peak(root, monkeypatch):
     # Parent holds 60 MiB plus its application, which grows from 40 to 80
     # and then returns to 40 between the two parent samples.
     parent = cgroup(root, "/slice", anon=100, swap=0, processes="")
@@ -199,8 +199,70 @@ def test_parent_reads_can_agree_while_child_peaks_between_them(root, monkeypatch
             "max_steady_state_fraction": 0.50, "max_overcommit_ratio": 2.0}
     snapshot = memory.reconcile(spec, {"app.service": service("app.service", "/slice/app.service")}, {}, root)
     assert snapshot.application_bytes == 80 * MIB
-    assert snapshot.admission_working_set_bytes == 180 * MIB
-    assert any("T1-8" in item for item in budget.admission_findings(spec, snapshot, 256))
+    assert snapshot.admission_working_set_bytes == 100 * MIB
+    assert not budget.admission_findings(spec, snapshot, 256)
+
+
+def test_cuts_sum_disjoint_roots_before_comparing_sample_totals(root, monkeypatch):
+    left = cgroup(root, "/left.slice", anon=120, swap=0, processes="")
+    right = cgroup(root, "/right.slice", anon=10, swap=0, processes="")
+    app = cgroup(root, "/left.slice/app.service", anon=10, swap=0)
+    cgroup(root, "/right.slice/empty.scope", anon=0, swap=0, processes="", populated=0)
+    real_read = memory.read_working_set
+
+    def changing(path):
+        if path == app:
+            (left / "memory.stat").write_text(f"anon {10 * MIB}\n")
+            (right / "memory.stat").write_text(f"anon {120 * MIB}\n")
+        return real_read(path)
+
+    monkeypatch.setattr(memory, "read_working_set", changing)
+    spec = {**SPEC, "ram_mb": 300, "reserve_fraction": 0.15,
+            "max_steady_state_fraction": 0.50, "max_overcommit_ratio": 2.0}
+    snapshot = memory.reconcile(spec, {"app.service": service("app.service", "/left.slice/app.service")}, {}, root)
+    assert not budget.admission_findings(spec, snapshot, 300)
+    assert [cut.working_sets for cut in snapshot.admission_cuts] == [
+        {"/left.slice": 120 * MIB, "/right.slice": 10 * MIB},
+        {"/left.slice": 10 * MIB, "/right.slice": 120 * MIB},
+    ]
+    assert snapshot.admission_cuts[0].finished_at <= snapshot.admission_cuts[1].started_at
+
+
+def test_first_outer_cut_over_limit_refuses_after_a_smaller_second_cut(root, monkeypatch):
+    parent = cgroup(root, "/slice", anon=165, swap=0, processes="")
+    app = cgroup(root, "/slice/app.service", anon=10, swap=0)
+    real_read = memory.read_working_set
+
+    def declining(path):
+        if path == app:
+            (parent / "memory.stat").write_text(f"anon {90 * MIB}\n")
+        return real_read(path)
+
+    monkeypatch.setattr(memory, "read_working_set", declining)
+    spec = {**SPEC, "ram_mb": 300, "reserve_fraction": 0.15,
+            "max_steady_state_fraction": 0.50, "max_overcommit_ratio": 2.0}
+    snapshot = memory.reconcile(spec, {"app.service": service("app.service", "/slice/app.service")}, {}, root)
+    assert any("T1-8" in item for item in budget.admission_findings(spec, snapshot, 300))
+    assert [sum(c.working_sets.values()) // MIB for c in snapshot.admission_cuts] == [165, 90]
+    meminfo = root.parent / "meminfo"
+    meminfo.write_text("MemTotal: 307200 kB\n")
+    assert budget.memory_sample(spec, snapshot, meminfo)["ts"] == snapshot.admission_cuts[0].finished_at
+
+
+def test_changed_owned_population_invalidates_both_cuts(root, monkeypatch):
+    cgroup(root, "/slice", processes="")
+    app = cgroup(root, "/slice/app.service")
+    real_read = memory.read_working_set
+
+    def exits(path):
+        if path == app:
+            (app / "cgroup.events").write_text("populated 0\n")
+        return real_read(path)
+
+    monkeypatch.setattr(memory, "read_working_set", exits)
+    snapshot = memory.reconcile(SPEC, {"app.service": service("app.service", "/slice/app.service")}, {}, root)
+    assert snapshot.application_bytes is None
+    assert any("population changed" in f for f in snapshot.findings)
 
 
 def test_manager_scope_may_only_hold_pid_one_through_the_snapshot(root, monkeypatch):

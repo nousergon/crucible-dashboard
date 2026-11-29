@@ -431,8 +431,25 @@ def test_retained_swap_consumes_batch_headroom_to_the_byte(environment, tmp_path
     assert budget.batch_capacity(SPEC, snapshot, 500).headroom_bytes == 160 * MIB - 4096
     assert any("headroom" in item for item in budget.admission_findings(SPEC, snapshot, 500))
     sample = budget.memory_sample(SPEC, snapshot, meminfo)
-    assert sample["admission_working_set_bound_bytes"] == 265 * MIB + 4096
+    assert sample["sampled_admission_working_set_bytes"] == 265 * MIB + 4096
     assert any("T1-8" in item for item in sample["admission_findings"])
+
+
+def test_unbounded_outer_sample_includes_retained_charge_once_and_excludes_platform_file_cache(
+    environment, tmp_path,
+):
+    root, services, meminfo = environment
+    system_slice = cgroup(root, "/system.slice", anon=100, swap=5, charge=450)
+    (root / "app.service").rename(system_slice / "app.service")
+    services["app.service"] = replace(services["app.service"], group="/system.slice/app.service")
+    snapshot = reconcile(environment, tmp_path)
+    assert not budget.admission_findings(SPEC, snapshot, 500)
+    sample = budget.memory_sample(SPEC, snapshot, meminfo)
+    assert sample["schema_version"] == 3
+    assert sample["known_application_mib"] == 90
+    assert sample["total_mib"] == 105
+    assert sample["batch_memory"]["headroom_mib"] == 320
+    assert all(cut["working_sets"] == {"/system.slice": 105 * MIB} for cut in sample["admission_cuts"])
 
 
 def test_retained_charge_also_reduces_the_raw_charge_headroom(environment, tmp_path):
