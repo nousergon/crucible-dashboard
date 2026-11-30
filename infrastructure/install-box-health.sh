@@ -11,6 +11,12 @@
 
 set -euo pipefail
 
+case "${1:-}" in
+    ""|--memory-bundle-only) ;;
+    *) echo "Usage: $0 [--memory-bundle-only]" >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || { echo "Too many arguments" >&2; exit 2; }
+
 REPO_INFRA="/home/ec2-user/alpha-engine-dashboard/infrastructure"
 SCRIPT_SRC="$REPO_INFRA/box_health.sh"
 SCRIPT_DST="/usr/local/bin/box_health.sh"
@@ -28,6 +34,7 @@ fi
 # Install the checker and its inputs outside the app checkout. The app
 # rollback can move that checkout backwards while host controls stay current.
 MEMORY_BUNDLE_ROOT="/usr/local/lib/box-health-memory"
+MEMORY_PUBLISHER="/usr/local/bin/emit_service_memory.sh"
 install_memory_budget_bundle() {
     (
         set -e
@@ -37,13 +44,25 @@ install_memory_budget_bundle() {
         exec 9>"$MEMORY_BUNDLE_ROOT/.lock"
         flock -x 9
         stage=$(mktemp -d "$MEMORY_BUNDLE_ROOT/budget.XXXXXXXX")
-        trap 'rm -rf -- "$stage"; rm -f -- "$stage.link"' EXIT
+        publisher_stage=""
+        trap 'rm -rf -- "$stage"; rm -f -- "$stage.link"; if [ -n "$publisher_stage" ]; then rm -f -- "$publisher_stage"; fi' EXIT
         chmod 0755 "$stage"
-        install -d -m 0755 "$stage/systemd/resource-limits"
+        install -d -m 0755 "$stage/systemd/resource-limits" "$stage/contracts"
         install -m 0644 "$REPO_INFRA/check_memory_budget.py" "$stage/check_memory_budget.py"
         install -m 0644 "$REPO_INFRA/workload_pauses.py" "$stage/workload_pauses.py"
         install -m 0644 "$REPO_INFRA/systemd_memory.py" "$stage/systemd_memory.py"
+        install -m 0644 "$REPO_INFRA/batch_memory.py" "$stage/batch_memory.py"
+        install -m 0644 "$REPO_INFRA/contracts/batch-memory.schema.json" "$stage/contracts/batch-memory.schema.json"
         install -m 0644 "$REPO_INFRA/systemd/resource-limits/budget.yaml" "$stage/systemd/resource-limits/budget.yaml"
+        # The existing publisher accepts both record versions. Upgrade it before
+        # exposing the new checker so a maintenance refusal cannot leave metrics
+        # using ingestion time. The normal installer owns first setup and timers.
+        if [ -f "$MEMORY_PUBLISHER" ] && ! cmp -s "$REPO_INFRA/emit_service_memory.sh" "$MEMORY_PUBLISHER"; then
+            publisher_stage=$(mktemp "${MEMORY_PUBLISHER}.XXXXXXXX")
+            install -m 0755 "$REPO_INFRA/emit_service_memory.sh" "$publisher_stage"
+            mv -f -- "$publisher_stage" "$MEMORY_PUBLISHER"
+            publisher_stage=""
+        fi
         ln -s "$(basename "$stage")" "$stage.link"
         # Publish the complete tree with one atomic rename. The watchdog's
         # shared lock keeps a generation available for the life of its reader.
@@ -56,6 +75,13 @@ install_memory_budget_bundle() {
     )
 }
 install_memory_budget_bundle
+
+# Updating the admission reader must not require admitting an application.
+# This mode publishes the checker and updates an existing sampler executable.
+if [ "${1:-}" = --memory-bundle-only ]; then
+    echo "Published memory checker bundle."
+    exit 0
+fi
 
 # Install the parser and its shell interface before the watchdog that loads them.
 install -m 0644 "$REPO_INFRA/workload_pauses.py" /usr/local/bin/workload_pauses.py

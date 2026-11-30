@@ -103,6 +103,7 @@ def _harness(
     for unit, (anon, swap) in present.items():
         d = cgroup / unit
         d.mkdir()
+        (d / "cgroup.events").write_text("populated 1\n")
         (d / "memory.stat").write_text(f"anon {anon}\nfile 12345\nslab 999\n")
         if unit != unreadable_swap:
             (d / "memory.swap.current").write_text(f"{swap}\n")
@@ -393,6 +394,7 @@ class TestOnBreachOnly:
         )
         assert "Name=Unit," not in calls
         rec = _record(proc)
+        assert "Timestamp=" + rec["ts"] in calls
         assert rec["at_or_over_t1_8"] is True
         assert rec["units"] == {"a.service": 2000, "stopped.service": 0}
 

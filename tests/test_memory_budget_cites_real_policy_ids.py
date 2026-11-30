@@ -24,6 +24,7 @@ A detector quotes the rule it evaluated. Naming a policy id it did not test is
 how a threshold nobody agreed to acquires the authority of one that was.
 """
 
+import ast
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).parent.parent
@@ -55,8 +56,12 @@ class TestSteadyStateBreachLine:
         and a naive substring search over the raw block matches that quotation
         rather than the emitted text."""
         src = CHECKER.read_text()
-        i = src.index("if ss_over:")
-        block = src[i : src.index("if tj_over:", i)]
+        checker = next(node for node in ast.parse(src).body
+                       if isinstance(node, ast.FunctionDef) and node.name == "check_budget")
+        breach = next(node for node in checker.body if isinstance(node, ast.If)
+                      and isinstance(node.test, ast.Name) and node.test.id == "ss_over")
+        block = ast.get_source_segment(src, breach)
+        assert block is not None
         return "\n".join(
             line for line in block.splitlines() if not line.lstrip().startswith("#")
         )

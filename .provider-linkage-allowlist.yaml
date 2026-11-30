@@ -12,7 +12,9 @@ entries:
       of the shared multi-tenant egress proxy (I7681) -- the note explains
       why a second systemd unit exists for the same host, it is not a call
       site.
-    expires: "2026-11-27"
+      2026-11-29 source review (alpha-engine-config-I14829) found the URL
+      only in the budget's note describing the shared proxy topology.
+    expires: "2026-12-28"
     tracking: alpha-engine-config-I9295
   - path: live/morning_brief.py
     pattern: "anthropic:sdk_client"
@@ -21,14 +23,18 @@ entries:
       (alpha-engine-config-I2997, migrated 2026-07-19; live-verified dead in
       production even before the migration). Not a live call site -- the
       module now calls krepis.router.resolve_group_spec exclusively.
-    expires: "2026-11-27"
+      2026-11-29 source review (alpha-engine-config-I14829) found the raw
+      SDK constructor only in the docstring. Live code resolves and calls krepis.
+    expires: "2026-12-28"
     tracking: alpha-engine-config-I9295
   - path: live/morning_brief.py
     pattern: "anthropic:env_key"
     reason: >-
       Same docstring narrative as the entry above -- describes the retired
       st.secrets["anthropic"]["ANTHROPIC_API_KEY"] read, not a live read.
-    expires: "2026-11-27"
+      2026-11-29 source review (alpha-engine-config-I14829) found the key
+      reference only in the module docstring's migration history.
+    expires: "2026-12-28"
     tracking: alpha-engine-config-I9295
   - path: tests/test_expenses_page.py
     pattern: "deepseek:base_url"
@@ -36,7 +42,9 @@ entries:
       Test fixture mocking the expense-collector's DeepSeek billing-error
       message string ("HTTP 500 from api.deepseek.com") -- billing telemetry
       display, not an LLM call site.
-    expires: "2026-11-27"
+      2026-11-29 source review (alpha-engine-config-I14829) found the URL
+      only in the test payload and its display assertion.
+    expires: "2026-12-28"
     tracking: alpha-engine-config-I9295
   - path: tests/test_no_secret_environ_reads.py
     pattern: "anthropic:env_key"
@@ -44,7 +52,9 @@ entries:
       _PINNED_SECRETS asserts ANTHROPIC_API_KEY is NEVER read via
       os.environ.get/getenv anywhere in the tree -- a regression test for
       the literal's absence, same shape as nousergon-data's identical entry.
-    expires: "2026-11-27"
+      2026-11-29 source review (alpha-engine-config-I14829) confirmed that
+      the negative test rejects direct environment reads of this literal.
+    expires: "2026-12-28"
     tracking: alpha-engine-config-I9295
   - path: tests/test_no_secret_environ_reads.py
     pattern: "openrouter:env_key"
@@ -52,7 +62,9 @@ entries:
       Same _PINNED_SECRETS shape as the entry above, for OPENROUTER_API_KEY
       (pinned 2026-07-19 alongside the morning_brief.py OpenRouter
       migration, I2997) -- a regression test for the literal's absence.
-    expires: "2026-11-27"
+      2026-11-29 source review (alpha-engine-config-I14829) confirmed that
+      the same negative test still protects this key literal.
+    expires: "2026-12-28"
     tracking: alpha-engine-config-I9295
 
   # -- `dist` class, enforcement flip (alpha-engine-config-I10225) --
