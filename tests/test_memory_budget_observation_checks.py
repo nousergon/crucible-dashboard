@@ -307,7 +307,12 @@ class TestTheBoundMeasuresTheWorkingSet:
             (REPO_ROOT / "infrastructure" / "systemd" / "resource-limits"
              / "budget.yaml").read_text()
         )
-        ram = int(spec["ram_mb"])
+        # The derivation's RAM is the box's RAM on the day it was made
+        # (2026-08-16, t3.medium), not whatever budget.yaml declares now: the
+        # warm readings below are from that box. The m6a.large resize
+        # (alpha-engine-config-I14931) kept 0.50 as a declared fraction.
+        ram = 3839
+        assert int(spec["ram_mb"]) >= ram   # a shrink would need a re-derivation
         old_limit = 0.60 * ram              # the bound before the switch
         warm_charge_mb = 1795               # box, 2026-08-16, warm caches
         warm_working_set_mb = 1420          # same reading, anon over budgeted units
