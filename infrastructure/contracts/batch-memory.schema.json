@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Systemd batch memory profile v1",
+  "description": "The consumer additionally verifies cap ordering, ownership and membership across groups and the application budget.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "expected_ram_mib", "groups"],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "expected_ram_mib": {"type": "integer", "minimum": 1},
+    "groups": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/group"}
+    }
+  },
+  "$defs": {
+    "group": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["unit", "memory_high_mib", "memory_max_mib", "memory_swap_max_mib", "members"],
+      "properties": {
+        "unit": {
+          "type": "string",
+          "maxLength": 255,
+          "pattern": "^(?!-|system\\.slice(?![\\s\\S]))(?:[A-Za-z0-9_.:-]|\\\\x[0-9A-Fa-f]{2})+\\.slice(?![\\s\\S])"
+        },
+        "memory_high_mib": {"type": "integer", "minimum": 1},
+        "memory_max_mib": {"type": "integer", "minimum": 1},
+        "memory_swap_max_mib": {"type": "integer", "minimum": 0},
+        "members": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 255,
+            "pattern": "^(?!-)(?:[A-Za-z0-9_.:-]|\\\\x[0-9A-Fa-f]{2})+(?:@(?:[A-Za-z0-9_.:-]|\\\\x[0-9A-Fa-f]{2})*)?\\.service(?![\\s\\S])"
+          }
+        }
+      }
+    }
+  }
+}

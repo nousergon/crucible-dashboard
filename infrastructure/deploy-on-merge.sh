@@ -255,6 +255,12 @@ CURRENT_SHA=$(sudo -u ec2-user git rev-parse HEAD)
 log "repo HEAD -> $CURRENT_SHA"
 log "$(sudo -u ec2-user git log --oneline -1)"
 
+# Publish admission tooling independently of application maintenance. Otherwise
+# a drifted application cap prevents delivery of the checker needed to qualify
+# its repair. This mode cannot restart units, change caps, or arm timers.
+bash "$REPO_DIR/infrastructure/install-box-health.sh" --memory-bundle-only >>"$LOG" 2>&1 \
+    || fail "memory checker bundle publication"
+
 # Capture the maintenance boundary before Python-parity can stop any service.
 # The same set is used for the later application restart and rollback. An
 # inactive or differently capped unit would be an activation, not maintenance.
@@ -708,6 +714,8 @@ if manifest_stale || any_file_state_stale \
     "$BOX_HEALTH_INFRA/workload_pauses.py:/usr/local/bin/workload_pauses.py" \
     "$BOX_HEALTH_INFRA/check_memory_budget.py:$MEMORY_BUNDLE_LIVE/check_memory_budget.py" \
     "$BOX_HEALTH_INFRA/workload_pauses.py:$MEMORY_BUNDLE_LIVE/workload_pauses.py" \
+    "$BOX_HEALTH_INFRA/batch_memory.py:$MEMORY_BUNDLE_LIVE/batch_memory.py" \
+    "$BOX_HEALTH_INFRA/contracts/batch-memory.schema.json:$MEMORY_BUNDLE_LIVE/contracts/batch-memory.schema.json" \
     "$BOX_HEALTH_INFRA/systemd_memory.py:$MEMORY_BUNDLE_LIVE/systemd_memory.py" \
     "$BOX_HEALTH_INFRA/systemd/resource-limits/budget.yaml:$MEMORY_BUNDLE_LIVE/systemd/resource-limits/budget.yaml" \
     "$BOX_HEALTH_INFRA/emit_box_health_hygiene.py:/usr/local/bin/emit_box_health_hygiene.py" \

@@ -152,8 +152,11 @@ def test_installed_memory_watchdog_reads_its_bundle_after_app_rollback(tmp_path,
         "max_steady_state_fraction: 0.60\nservices:\n"
         "  - unit: parked.service\n    memory_high: 100M\n    memory_max: 150M\n"
     )
-    for name in ("workload_pauses.py", "systemd_memory.py", "check_memory_budget.py"):
+    for name in ("workload_pauses.py", "systemd_memory.py", "check_memory_budget.py", "batch_memory.py"):
         shutil.copy(INFRA / name, checkout / name)
+    (checkout / "contracts").mkdir()
+    schema = "contracts/batch-memory.schema.json"
+    shutil.copy(INFRA / schema, checkout / schema)
     bundle = tmp_path / "installed"
     installer = _function(INFRA / "install-box-health.sh", "install_memory_budget_bundle")
     subprocess.run(
@@ -167,6 +170,9 @@ def test_installed_memory_watchdog_reads_its_bundle_after_app_rollback(tmp_path,
     (checkout / "dashboard.service").touch()
     (checkout / "workload_pauses.py").unlink()
     (checkout / "systemd_memory.py").unlink()
+    (checkout / "batch_memory.py").unlink()
+    (checkout / schema).unlink()
+    assert (bundle / "current" / schema).read_bytes() == (INFRA / schema).read_bytes()
     (checkout / "check_memory_budget.py").write_text("raise SystemExit(99)\n")
     budget.write_text(budget.read_text().replace("parked.service", "dashboard.service"))
 

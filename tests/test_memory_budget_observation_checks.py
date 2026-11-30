@@ -31,7 +31,16 @@ _SPEC = importlib.util.spec_from_file_location(
 cmb = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(cmb)
 
+from infrastructure.systemd_memory import AdmissionCut
+
 MB = 1024**2
+
+
+def _capture_fixture(spec, tmp_path):
+    paths = {row["unit"]: tmp_path / "cgroup" / row["unit"] for row in spec["services"]}
+    return cmb.Snapshot("fixture", {}, paths, [], admission_cuts=(
+        AdmissionCut("start 1", "end 1", {}, 0, 0), AdmissionCut("start 2", "end 2", {}, 0, 0),
+    ))
 
 
 def _cgroup(tmp_path, unit, *, current=None, peak=None, high=None,
@@ -655,9 +664,7 @@ class TestRuntimeOverrideAttachesToMainsDriftBreach:
                                  "ActiveEnterTimestampMonotonic": "0"}[prop],
         )
         monkeypatch.setattr(cmb, "ram_mb_from_proc", lambda: 2000)
-        monkeypatch.setattr(cmb, "capture", lambda spec, pauses, root: cmb.Snapshot(
-            "fixture", {}, {row["unit"]: tmp_path / "cgroup" / row["unit"] for row in spec["services"]}, [],
-        ))
+        monkeypatch.setattr(cmb, "capture", lambda spec, pauses, root: _capture_fixture(spec, tmp_path))
         monkeypatch.setattr(cmb, "_DROPIN_ROOT", tmp_path / "etc")
         monkeypatch.setattr(cmb, "_THROTTLE_STATE", tmp_path / "throttle-state")
         argv = sys.argv
@@ -767,9 +774,7 @@ class TestUncensorMeasurementWindow:
                                 "ActiveEnterTimestampMonotonic": "0"}[prop],
         )
         monkeypatch.setattr(cmb, "ram_mb_from_proc", lambda: 2000)
-        monkeypatch.setattr(cmb, "capture", lambda spec, pauses, root: cmb.Snapshot(
-            "fixture", {}, {row["unit"]: tmp_path / "cgroup" / row["unit"] for row in spec["services"]}, [],
-        ))
+        monkeypatch.setattr(cmb, "capture", lambda spec, pauses, root: _capture_fixture(spec, tmp_path))
         monkeypatch.setattr(cmb, "_DROPIN_ROOT", tmp_path / "etc")
         monkeypatch.setattr(cmb, "_RUNTIME_DROPIN_ROOT", tmp_path / "runtime-empty")
         monkeypatch.setattr(cmb, "_THROTTLE_STATE", tmp_path / "throttle-state")
@@ -862,9 +867,7 @@ class TestUncensorMeasurementWindow:
         monkeypatch.setattr(cmb, "systemd_show",
                              lambda unit, prop: live[unit][prop])
         monkeypatch.setattr(cmb, "ram_mb_from_proc", lambda: 700)
-        monkeypatch.setattr(cmb, "capture", lambda spec, pauses, root: cmb.Snapshot(
-            "fixture", {}, {row["unit"]: tmp_path / "cgroup" / row["unit"] for row in spec["services"]}, [],
-        ))
+        monkeypatch.setattr(cmb, "capture", lambda spec, pauses, root: _capture_fixture(spec, tmp_path))
         monkeypatch.setattr(cmb, "_DROPIN_ROOT", tmp_path / "etc")
         monkeypatch.setattr(cmb, "_RUNTIME_DROPIN_ROOT", tmp_path / "runtime-empty")
         monkeypatch.setattr(cmb, "_THROTTLE_STATE", tmp_path / "throttle-state")

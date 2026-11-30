@@ -12,16 +12,22 @@ from pathlib import Path
 from typing import TypedDict
 
 if __package__:
+    from .batch_memory import MIB, BatchGroup, BatchProfile, probe_name
     from .workload_pauses import WorkloadPause, verify_pause_guard
 else:
+    from batch_memory import MIB, BatchGroup, BatchProfile, probe_name
     from workload_pauses import WorkloadPause, verify_pause_guard
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
-MIB = 1024**2
 _UNIT = re.compile(r"[A-Za-z0-9_.@:\\\\-]+\.service", re.ASCII)
 _PROPERTIES = (
     "Id", "Names", "LoadState", "ActiveState", "Type", "ControlGroup",
-    "UnitFileState", "MemoryMax", "MainPID", "SubState", "FragmentPath", "TriggeredBy",
+    "UnitFileState", "MemoryMax", "MainPID", "SubState", "FragmentPath", "TriggeredBy", "Slice",
+)
+_SLICE_LIMITS = (
+    ("MemoryHigh", "memory.high"),
+    ("MemoryMax", "memory.max"),
+    ("MemorySwapMax", "memory.swap.max"),
 )
 _INACTIVE = {"inactive", "failed"}
 _LOCAL_UNITS = ("/etc/systemd/system/", "/run/systemd/system/", "/usr/local/lib/systemd/system/")
@@ -80,6 +86,27 @@ class Service:
     substate: str = ""
     fragment: str = ""
     triggered_by: frozenset[str] = frozenset()
+    slice_unit: str = ""
+
+
+@dataclass(frozen=True)
+class Slice:
+    unit: str
+    load: str
+    active: str
+    group: str
+    memory_high: str
+    memory_max: str
+    memory_swap_max: str
+
+
+@dataclass(frozen=True)
+class BatchObservation:
+    declared_mib: int
+    reserved_mib: int | None
+    control_group: str | None
+    members: dict[str, str]
+    findings: list[str]
 
 
 @dataclass(frozen=True)
@@ -94,6 +121,15 @@ class Observation:
 
 
 @dataclass(frozen=True)
+class AdmissionCut:
+    started_at: str
+    finished_at: str
+    working_sets: dict[str, int]
+    application_charge_bytes: int | None
+    retained_leaf_bytes: int
+
+
+@dataclass(frozen=True)
 class Snapshot:
     timestamp: str
     rows: dict[str, Observation]
@@ -101,6 +137,10 @@ class Snapshot:
     findings: list[str]
     admission_findings: list[str] = field(default_factory=list)
     aliases: dict[str, str] = field(default_factory=dict)
+    batch_profile: BatchProfile | None = None
+    batch_profile_error: str | None = None
+    batch_groups: dict[str, BatchObservation] = field(default_factory=dict)
+    admission_cuts: tuple[AdmissionCut, ...] = ()
 
     def observation(self, name: str) -> Observation | None:
         return self.rows.get(self.aliases.get(name, name))
@@ -115,6 +155,32 @@ class Snapshot:
     @property
     def application_bytes(self) -> int | None:
         return None if self.findings else self.known_application_bytes
+
+    @property
+    def highest_admission_cut(self) -> AdmissionCut | None:
+        """Largest observed cut total. The samples do not measure intervening peaks."""
+        if self.findings or len(self.admission_cuts) != 2:
+            return None
+        return max(self.admission_cuts, key=lambda cut: sum(cut.working_sets.values()))
+
+    @property
+    def admission_working_set_bytes(self) -> int | None:
+        cut = self.highest_admission_cut
+        return sum(cut.working_sets.values()) if cut is not None else None
+
+    @property
+    def batch_reserved_mib(self) -> int | None:
+        if self.batch_profile_error or (
+            self.batch_profile and len(self.batch_groups) != len(self.batch_profile.groups)
+        ):
+            return None
+        reserves = [row.reserved_mib for row in self.batch_groups.values()]
+        return None if None in reserves else sum(value for value in reserves if value is not None)
+
+    @property
+    def grouped_units(self) -> set[str]:
+        return {unit for row in self.batch_groups.values() if row.reserved_mib is not None
+                for unit in row.members}
 
 
 def _command(*args: str) -> str:
@@ -141,21 +207,72 @@ def service_names(value: str) -> frozenset[str]:
 
 def live_services(expected: set[str]) -> dict[str, Service]:
     """Resolve live and declared names, including aliases and inactive entries."""
-    listing = _command(
-        "systemctl", "list-units", "--all", "--type=service",
-        "--plain", "--no-legend", "--no-pager",
-    )
-    listed = {line.split()[0] for line in listing.splitlines() if line.strip()}
-    if not listed or any(not _valid_unit(unit) for unit in listed | expected):
-        raise ValueError("systemd service inventory is empty or contains invalid names")
-    names = sorted(listed | expected)
+    return _live_services(expected, None)[0]
+
+
+def _service_listing(stdout: str) -> set[str]:
+    listed = {line.split()[0] for line in stdout.splitlines() if line.strip()}
+    if any(not _valid_unit(unit) for unit in listed):
+        raise ValueError("systemd service inventory contains invalid names")
+    return listed
+
+
+def _show_properties(names: set[str], properties: tuple[str, ...]) -> list[dict[str, str]]:
     shown = _command(
         "systemctl", "show", "--all", "--no-pager",
-        *(f"--property={key}" for key in _PROPERTIES), "--", *names,
+        *(f"--property={key}" for key in properties), "--", *sorted(names),
     )
+    return [dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            for block in shown.strip().split("\n\n")]
+
+
+def _batch_service_files(profile: BatchProfile) -> set[str]:
+    installed = _service_listing(_command(
+        "systemctl", "list-unit-files", "--type=service", "--no-legend", "--no-pager",
+    ))
+    locations = shlex.split(_command("systemctl", "show", "--property=UnitPath", "--value"))
+    if not locations or not all(Path(location).is_absolute() for location in locations):
+        raise ValueError("systemd UnitPath is empty or invalid")
+    for directory in map(Path, locations):
+        try:
+            entries = list(directory.iterdir())
+        except FileNotFoundError:
+            continue  # Systemd includes optional search directories in UnitPath.
+        # list-unit-files omits instances which exist only as a drop-in. They
+        # can override the template even when no timer has loaded them yet.
+        installed.update(entry.name.removesuffix(".d") for entry in entries
+                         if entry.name.endswith(".service.d") and entry.is_dir())
+    return {unit for unit in installed if not unit.endswith("@.service")
+            and any(group.member_for(unit) is not None for group in profile.groups)}
+
+
+def _live_services(
+    expected: set[str], profile: BatchProfile | None,
+) -> tuple[dict[str, Service], dict[str, str]]:
+    listed = _service_listing(_command(
+        "systemctl", "list-units", "--all", "--type=service",
+        "--plain", "--no-legend", "--no-pager",
+    ))
+    if not listed or any(not _valid_unit(unit) for unit in expected):
+        raise ValueError("systemd service inventory is empty or contains invalid names")
+    names = listed | expected
+    probes: dict[str, str] = {}
+    if profile is not None:
+        names.update(profile.exact_members)
+        defaults = profile.template_probes
+        if defaults:
+            names.update(_batch_service_files(profile))
+        if any(not _valid_unit(unit) for unit in names):
+            raise ValueError("batch service inventory contains invalid systemd names")
+        for original, template in defaults.items():
+            probe = original
+            attempt = 1
+            while probe in names:
+                attempt += 1
+                probe = probe_name(template, attempt)
+            probes[probe] = template
     services: dict[str, Service] = {}
-    for block in shown.strip().split("\n\n"):
-        values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+    for values in _show_properties(names | probes.keys(), _PROPERTIES):
         unit = values.get("Id", "")
         if not _valid_unit(unit) or not values.get("LoadState") or not values.get("ActiveState"):
             raise ValueError("systemd service inventory contains an incomplete entry")
@@ -171,16 +288,33 @@ def live_services(expected: set[str]) -> dict[str, Service]:
             values.get("Type", ""), values.get("ControlGroup", ""),
             values.get("UnitFileState", ""), values.get("MemoryMax", ""),
             int(raw_pid), values.get("SubState", ""), values.get("FragmentPath", ""),
-            frozenset(values.get("TriggeredBy", "").split()),
+            frozenset(values.get("TriggeredBy", "").split()), values.get("Slice", ""),
         )
         for alias in aliases:
             if alias in services and services[alias] != service:
                 raise ValueError(f"{alias}: systemd returned inconsistent service identities")
             services[alias] = service
-    missing = sorted(set(names) - services.keys())
+    missing = sorted((names | probes.keys()) - services.keys())
     if missing:
         raise ValueError(f"systemd did not return properties for: {', '.join(missing)}")
-    return services
+    # A probe must read the base template, not an alias of some other real
+    # instance in the inventory. A colliding real instance keeps its own row.
+    for probe, template in probes.items():
+        if not services[probe].names.isdisjoint(names):
+            raise ValueError(f"{template}: validation instance {probe} aliases a real service")
+    return services, probes
+
+
+def _live_slices(profile: BatchProfile) -> dict[str, Slice]:
+    names = {group.unit for group in profile.groups}
+    props = ("Id", "LoadState", "ActiveState", "ControlGroup", "MemoryHigh", "MemoryMax", "MemorySwapMax")
+    slices: dict[str, Slice] = {}
+    for values in _show_properties(names, props):
+        unit = values.get("Id", "")
+        if unit not in names or unit in slices:
+            raise ValueError(f"{unit!r}: unexpected or duplicate systemd batch slice identity")
+        slices[unit] = Slice(unit, *(values.get(prop, "") for prop in props[1:]))
+    return slices
 
 
 def listener_ports() -> set[int]:
@@ -225,58 +359,140 @@ def _direct_processes(path: Path) -> set[int]:
     return {int(pid) for pid in (path / "cgroup.procs").read_text().split()}
 
 
-def _local_working_set(path: Path, children: list[Path]) -> int:
-    """Bracket child reads with parent reads to identify local, unowned charge."""
-    for _ in range(3):
-        before = read_working_set(path)
-        accounted = sum(read_working_set(child) for child in children)
-        after = read_working_set(path)
-        if before == after and accounted <= after:
-            return after - accounted
-    raise ValueError("hierarchical counters changed during ownership reconciliation")
-
-
-def _unowned_cgroups(root: Path, owners: set[Path]) -> tuple[dict[str, Observation], set[Path], list[str]]:
-    """Stop at service-owned subtrees: their memory counters are hierarchical."""
-    rows: dict[str, Observation] = {}
-    findings: list[str] = []
-
-    scanned: set[Path] = set()
-
-    def walk_error(error: OSError) -> None:
-        findings.append(f"cgroup inventory unreadable: {error}")
-
-    for path_name, dirs, _ in os.walk(root, onerror=walk_error):
-        path = Path(path_name)
-        scanned.add(path)
-        children = [path / name for name in dirs]
-        dirs[:] = [child for child in dirs if path / child not in owners]
-        group = "/" if path == root else "/" + path.relative_to(root).as_posix()
+def _verify_root_processes(direct: set[int]) -> None:
+    # Kernel threads and PID 1 can reside at the cgroup root. Any
+    # other userspace process there has no managed service owner.
+    for pid in direct - {1}:
         try:
+            proc_stat = Path(f"/proc/{pid}/stat").read_text()
+        except FileNotFoundError:
+            continue  # the process exited after cgroup.procs
+        flags = int(proc_stat.rsplit(")", 1)[1].split()[6])
+        if not flags & 0x00200000:  # Linux PF_KTHREAD
+            raise ValueError("unowned userspace process at the cgroup root")
+
+
+def _child_cgroups(path: Path) -> dict[Path, int]:
+    with os.scandir(path) as entries:
+        return {path / entry.name: entry.inode() for entry in entries if entry.is_dir(follow_symlinks=False)}
+
+
+@dataclass
+class _CgroupInventory:
+    root: Path
+    rows: dict[str, Observation] = field(default_factory=dict)
+    findings: list[str] = field(default_factory=list)
+    populations: dict[Path, int] = field(default_factory=dict)
+    children: dict[Path, dict[Path, int]] = field(default_factory=dict)
+    permitted_pids: dict[Path, set[int]] = field(default_factory=dict)
+    empty_leaves: set[Path] = field(default_factory=set)
+
+    def group(self, path: Path) -> str:
+        return "/" if path == self.root else "/" + path.relative_to(self.root).as_posix()
+
+    def record_error(self, path: Path, error: Exception) -> None:
+        group = self.group(path)
+        self.findings.append(f"{group}: cgroup inventory or memory unreadable: {error}")
+        self.rows[group] = Observation("unowned", "unmeasured", group, None, None, str(error))
+
+    def retained_leaf(self, path: Path, observed: int) -> None:
+        if _counter(path / "cgroup.events", "populated") != 0:
+            raise ValueError("unowned cgroup leaf is populated without visible direct processes")
+        group = self.group(path)
+        previous = self.rows.get(group)
+        if observed and (previous is None or observed > (previous.working_set_bytes or 0)):
+            self.rows[group] = Observation("retained", "observed", group, observed, None,
+                                           "unpopulated cgroup retains anonymous or swapped memory")
+
+    def sample(
+        self, outer: set[Path], applications: set[Path], measure_charge: bool,
+    ) -> AdmissionCut | None:
+        """Read each disjoint root once. Per-service working sets are diagnostic."""
+        started = datetime.now(timezone.utc).isoformat()
+        path = self.root
+        try:
+            readings: dict[str, int] = {}
+            for path in sorted(outer):
+                readings[self.group(path)] = read_working_set(path)
+            retained = 0
+            for path in sorted(self.empty_leaves):
+                group = self.group(path)
+                value = readings[group] if group in readings else read_working_set(path)
+                self.retained_leaf(path, value)
+                retained += value
+            charge = None
+            if measure_charge:
+                charge = 0
+                for path in sorted(applications):
+                    charge += _counter(path / "memory.current")
+        except (OSError, ValueError) as error:
+            self.record_error(path, error)
+            return None
+        return AdmissionCut(started, datetime.now(timezone.utc).isoformat(), readings, charge, retained)
+
+    def verify(self) -> None:
+        for path, population in self.populations.items():
+            try:
+                if _counter(path / "cgroup.events", "populated") != population:
+                    raise ValueError("cgroup population changed during admission samples")
+            except (OSError, ValueError) as error:
+                self.record_error(path, error)
+        for path, initial in self.children.items():
+            try:
+                if path == self.root:
+                    _verify_root_processes(_direct_processes(path))
+                elif path in self.permitted_pids and _direct_processes(path) - self.permitted_pids[path]:
+                    raise ValueError("unowned processes appeared during ownership reconciliation")
+                if _child_cgroups(path) != initial:
+                    raise ValueError("cgroup children changed during ownership reconciliation")
+            except (OSError, ValueError, IndexError) as error:
+                self.record_error(path, error)
+
+
+def _unowned_cgroups(root: Path, owners: set[Path], bounded_slices: set[Path]) -> _CgroupInventory:
+    """Verify process ownership separately from hierarchical memory accounting."""
+    inventory = _CgroupInventory(root)
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        group = inventory.group(path)
+        try:
+            children = _child_cgroups(path)
+            inventory.children[path] = children
+            pending.extend(child for child in children if child not in owners)
             direct = _direct_processes(path)
             if path == root:
-                # Kernel threads and PID 1 can reside at the cgroup root. Any
-                # other userspace process there has no managed service owner.
-                for pid in direct - {1}:
-                    try:
-                        proc_stat = Path(f"/proc/{pid}/stat").read_text()
-                    except FileNotFoundError:
-                        continue  # the process exited after cgroup.procs
-                    flags = int(proc_stat.rsplit(")", 1)[1].split()[6])
-                    if not flags & 0x00200000:  # Linux PF_KTHREAD
-                        raise ValueError("unowned userspace process at the cgroup root")
+                _verify_root_processes(direct)
                 continue
             if group == "/init.scope" and direct == {1} and not children:
-                continue  # the systemd manager itself is platform infrastructure
-            observed = _local_working_set(path, children) if children else read_working_set(path)
-            if direct or observed:
-                reason = "unowned cgroup with processes or non-reclaimable memory"
-                rows[group] = Observation("unowned", "observed", group, observed, None, reason)
-                findings.append(f"{group}: {reason}")
+                inventory.permitted_pids[path] = {1}  # the systemd manager itself
+                continue
+            if direct:
+                observed = read_working_set(path)
+                reason = "unowned cgroup with processes"
+                inventory.rows[group] = Observation("unowned", "observed", group, observed, None, reason)
+                inventory.findings.append(f"{group}: {reason}")
+                continue
+            inventory.permitted_pids[path] = set()
+            if path in bounded_slices:
+                continue  # Its finite kernel ceiling already reserves retained charge.
+            if any(parent in bounded_slices for parent in path.parents):
+                if not any(path in owner.parents for owner in owners):
+                    raise ValueError("undeclared cgroup below batch slice")
+                continue  # Membership validation covers the service owners beneath it.
+            if not children:
+                inventory.empty_leaves.add(path)
         except (OSError, ValueError, IndexError) as error:
-            findings.append(f"{group}: cgroup inventory or memory unreadable: {error}")
-            rows[group] = Observation("unowned", "unmeasured", group, None, None, str(error))
-    return rows, scanned, findings
+            inventory.record_error(path, error)
+    for path in sorted((inventory.children.keys() | owners) - {root}):
+        try:
+            value = _counter(path / "cgroup.events", "populated")
+            if value not in {0, 1}:
+                raise ValueError("invalid cgroup population")
+            inventory.populations[path] = value
+        except (OSError, ValueError) as error:
+            inventory.record_error(path, error)
+    return inventory
 
 
 def _declared_classes(spec: ObservationSpec) -> dict[str, tuple[str, str | None]]:
@@ -315,9 +531,162 @@ def _paused(
     )
 
 
+def _slice_path(
+    group: BatchGroup, live: Slice | None, root: Path, errors: list[str],
+) -> tuple[Path, int, int] | None:
+    if live is None or live.unit != group.unit or live.load != "loaded" or not live.active:
+        errors.append(f"{group.unit}: batch slice identity/state is missing or not loaded")
+        return None
+    expected = "/" + "/".join(group.slice_hierarchy)
+    path = cgroup_path(root, expected)
+    if live.group != expected and (live.group or live.active not in _INACTIVE):
+        errors.append(f"{group.unit}: unexpected or missing ControlGroup {live.group!r}, expected {expected}")
+        return None
+    limits = (
+        (live.memory_high, group.memory_high_mib * MIB),
+        (live.memory_max, group.memory_max_mib * MIB),
+        (live.memory_swap_max, group.memory_swap_max_mib * MIB),
+    )
+    for (prop, _), (loaded, wanted) in zip(_SLICE_LIMITS, limits, strict=True):
+        if loaded != str(wanted):
+            errors.append(f"{group.unit}: loaded {prop} {loaded!r} differs from {wanted} bytes")
+    try:
+        before = path.stat()
+    except FileNotFoundError:
+        if not live.group and live.active in _INACTIVE:
+            return None
+        errors.append(f"{group.unit}: live ControlGroup {expected} is missing")
+        return None
+    except OSError as error:
+        errors.append(f"{group.unit}: live ControlGroup unreadable: {error}")
+        return None
+    if not live.group:
+        errors.append(f"{group.unit}: ControlGroup is unassigned but {expected} exists")
+    for (_, filename), (_, wanted) in zip(_SLICE_LIMITS, limits, strict=True):
+        try:
+            actual = _counter(path / filename)
+        except (OSError, ValueError) as error:
+            errors.append(f"{group.unit}: {filename} unreadable: {error}")
+        else:
+            if actual != wanted:
+                errors.append(f"{group.unit}: kernel {filename} {actual} differs from {wanted} bytes")
+    # Lowering memory.max or memory.swap.max need not reclaim already charged
+    # bytes immediately. Each controller must fit its own reserved share.
+    for filename, maximum in (("memory.current", group.memory_max_mib * MIB),
+                              ("memory.swap.current", group.memory_swap_max_mib * MIB)):
+        try:
+            current = _counter(path / filename)
+        except (OSError, ValueError) as error:
+            errors.append(f"{group.unit}: {filename} unreadable: {error}")
+        else:
+            if current > maximum:
+                errors.append(f"{group.unit}: {filename} {current} exceeds reserved {maximum} bytes")
+    try:
+        after = path.stat()
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            raise ValueError("cgroup was replaced during limit verification")
+    except (OSError, ValueError) as error:
+        errors.append(f"{group.unit}: live ControlGroup unreadable: {error}")
+    return path, before.st_dev, before.st_ino
+
+
+def _batch_membership(
+    profile: BatchProfile, slices: dict[str, Slice], services: dict[str, Service],
+    classes: dict[str, tuple[str, str | None]], root: Path, owners: dict[Path, str],
+    template_probes: dict[str, str], probe_only: set[str],
+) -> tuple[dict[str, BatchObservation], set[str], dict[str, tuple[Path, int, int] | None]]:
+    errors: dict[str, list[str]] = {group.unit: [] for group in profile.groups}
+    members: dict[str, dict[str, str]] = {group.unit: {} for group in profile.groups}
+    paths: dict[str, Path | None] = {}
+    proofs: dict[str, tuple[Path, int, int] | None] = {}
+    qualified: set[str] = set()
+    for group in profile.groups:
+        errors_for_group = errors[group.unit]
+        proof = _slice_path(group, slices.get(group.unit), root, errors_for_group)
+        proofs[group.unit] = proof
+        path = proof[0] if proof is not None else None
+        paths[group.unit] = path
+        if path is not None:
+            owner = next((owners[parent] for parent in (path, *path.parents) if parent in owners), None)
+            if owner is not None:
+                errors_for_group.append(f"{group.unit}: batch slice ControlGroup conflicts with {owner}")
+        for name in sorted(group.members & profile.exact_members):
+            if name not in services:
+                errors_for_group.append(f"{group.unit}: {name} has no loaded systemd inventory entry")
+        for probe, template in sorted(template_probes.items()):
+            if template in group.members and probe not in services:
+                errors_for_group.append(f"{group.unit}: {template} has no systemd template readback")
+
+    for service in {entry.unit: entry for entry in services.values()}.values():
+        matches = [(group.unit, names) for group in profile.groups if (
+            names := {name for alias in service.names if (name := group.member_for(alias)) is not None}
+        )]
+        path = None
+        if service.group:
+            try:
+                path = cgroup_path(root, service.group)
+            except ValueError:
+                path = None  # The common ownership scan already reports the invalid path.
+        containing = {
+            unit for unit, parent in paths.items() if path is not None and parent is not None
+            and (path == parent or parent in path.parents)
+        }
+        assigned = {unit for unit, _ in matches}
+        for unit in sorted(((containing | {service.slice_unit}) & errors.keys()) - assigned):
+            errors[unit].append(f"{unit}: {service.unit} is an undeclared batch service")
+        if not matches:
+            continue
+        # A service can resolve to several aliases or template families. It
+        # must have a single declaration, even when both choose the same slice.
+        if len(matches) != 1 or len(matches[0][1]) != 1:
+            for unit in sorted(assigned):
+                errors[unit].append(f"{unit}: {service.unit} resolves to multiple batch members")
+            continue
+        unit, declarations = matches[0]
+        declaration = next(iter(declarations))
+        probe = service.unit in probe_only
+        identity = f"{declaration} via {service.unit}" if probe else service.unit
+        prefix = f"{unit}: {identity}"
+        issue: str | None = None
+        if any(classes.get(alias, ("", None))[0] == "application" for alias in service.names):
+            issue = "application service cannot be a batch member"
+        elif service.load != "loaded":
+            issue = "batch member is not loaded"
+        elif service.kind != "oneshot":
+            issue = "batch member must have Type=oneshot"
+        elif service.slice_unit != unit:
+            issue = f"configured Slice {service.slice_unit!r} differs from {unit}"
+        elif service.group and (path is None or unit not in containing or path == paths[unit]):
+            issue = f"ControlGroup {service.group!r} is not below the batch slice ControlGroup"
+        elif not service.group and (
+            service.main_pid or (service.active not in _INACTIVE and service.substate != "exited")
+        ):
+            issue = "live batch member has no ControlGroup"
+        elif probe and (service.group or service.active not in _INACTIVE):
+            issue = "template validation instance unexpectedly has live state"
+        if issue is not None:
+            errors[unit].append(f"{prefix}: {issue}")
+        elif not probe:
+            qualified.add(service.unit)
+            members[unit][service.unit] = declaration
+
+    observations: dict[str, BatchObservation] = {}
+    for group in profile.groups:
+        path = paths[group.unit]
+        group_errors = errors[group.unit]
+        observations[group.unit] = BatchObservation(
+            group.reserved_mib, None if group_errors else group.reserved_mib,
+            "/" + path.relative_to(root).as_posix() if path is not None else None,
+            members[group.unit], group_errors,
+        )
+    return observations, qualified, proofs
+
+
 def reconcile(
     spec: ObservationSpec, services: dict[str, Service], pauses: dict[str, WorkloadPause],
-    root: Path = CGROUP_ROOT, ports: set[int] | None = None,
+    root: Path = CGROUP_ROOT, ports: set[int] | None = None, *,
+    profile: BatchProfile | None = None, slices: dict[str, Slice] | None = None,
+    template_probes: dict[str, str] | None = None,
 ) -> Snapshot:
     """Report coverage and working set. Every incomplete snapshot blocks admission."""
     classes = _declared_classes(spec)
@@ -326,8 +695,12 @@ def reconcile(
     admission_findings: list[str] = []
     paths: dict[str, Path] = {}
     owners: dict[Path, str] = {}
-    unique = {service.unit: service for service in services.values()}
-    aliases = {alias: service.unit for alias, service in services.items()}
+    ownership_conflicts: dict[Path, str] = {}
+    if template_probes is None:
+        template_probes = profile.template_probes if profile is not None else {}
+    probes = {services[probe].unit for probe in template_probes if probe in services}
+    unique = {service.unit: service for service in services.values() if service.unit not in probes}
+    aliases = {alias: service.unit for alias, service in services.items() if service.unit not in probes}
     declared_timers = {entry["unit"] for entry in spec.get("timers") or []}
     for service in unique.values():
         if not service.group:
@@ -341,6 +714,7 @@ def reconcile(
             owner = owners[path]
             detail = f"{service.group}: conflicting owners {owner} and {service.unit}"
             findings.append(detail)
+            ownership_conflicts[path] = detail
             rows[owner] = Observation("unclassified", "unmeasured", service.group, None, None, detail)
             rows[service.unit] = rows[owner]
         owners[path] = service.unit
@@ -348,13 +722,37 @@ def reconcile(
     for path, unit in owners.items():
         parent = next((owners[p] for p in path.parents if p in owners), None)
         if parent is not None:
-            findings.append(f"{unit}: ControlGroup is already covered by parent service {parent}")
+            detail = f"{unit}: ControlGroup is already covered by parent service {parent}"
+            findings.append(detail)
+            ownership_conflicts[path] = detail
             rows[unit] = Observation("unclassified", "unmeasured", str(path), None, None)
 
-    unowned, scanned, errors = _unowned_cgroups(root, set(owners))
-    findings.extend(errors)
-    known_paths = set(owners) | scanned
-    rows.update(unowned)
+    batch_groups: dict[str, BatchObservation] = {}
+    qualified: set[str] = set()
+    proofs: dict[str, tuple[Path, int, int] | None] = {}
+    if profile is not None:
+        batch_groups, qualified, proofs = _batch_membership(
+            profile, slices or {}, services, classes, root, owners, template_probes, probes,
+        )
+    bounded = {proof[0] for unit, proof in proofs.items() if proof and not batch_groups[unit].findings}
+    inventory = _unowned_cgroups(root, set(owners), bounded)
+    applications = {
+        path for path, unit in owners.items()
+        if any(classes.get(alias, ("", None))[0] == "application" for alias in unique[unit].names)
+    }
+    # An ordinary top-level slice includes all its descendants and retained
+    # charges. A service attached directly below root contributes if budgeted
+    # as an application. A separately bounded top-level batch is reserved once.
+    # With a nested batch the outer reading includes its present usage. Keep
+    # that conservative overlap with its future reserve: no local counter
+    # safely separates its unbounded siblings from the parent on this kernel.
+    outer = {
+        child for child in inventory.children.get(root, {})
+        if child in applications or (inventory.permitted_pids.get(child) == set() and child not in bounded)
+    }
+    measure_charge = profile is not None or bool(spec.get("timer_jobs"))
+    first = inventory.sample(outer, applications, measure_charge)
+    known_paths = set(owners) | inventory.children.keys()
     mandatory = {unit for unit, (category, _) in classes.items() if category in {"application", "batch"}}
     mandatory.update(unit for unit in pauses if unit.endswith(".service"))
     for unit in sorted(mandatory | unique.keys()):
@@ -374,6 +772,8 @@ def reconcile(
         declared = sorted(declarations)
         paused = sorted(pause_names)
         category, reason = classes[declared[0]] if declared else ("unclassified", None)
+        if category == "unclassified" and unit in qualified:
+            category = "batch"
         live_max = service.memory_max or None
         group = service.group or None
         path = paths.get(unit)
@@ -427,12 +827,49 @@ def reconcile(
                 findings.append(f"{unit}: {reason}")
         rows[unit] = Observation(category, state, group, working, live_max, reason, service.load)
 
-    return Snapshot(datetime.now(timezone.utc).isoformat(), rows, paths, findings, admission_findings, aliases)
+    last = inventory.sample(outer, applications, measure_charge)
+    inventory.verify()
+    findings.extend(inventory.findings)
+    rows.update(inventory.rows)
+    for group in profile.groups if profile is not None else ():
+        unit = group.unit
+        observed = batch_groups[unit]
+        group_errors = list(observed.findings)
+        if not group_errors:
+            final = _slice_path(group, (slices or {}).get(unit), root, group_errors)
+            if final != proofs[unit]:
+                group_errors.append(f"{unit}: batch ControlGroup was replaced or changed during inventory")
+        if observed.control_group is not None:
+            group_path = cgroup_path(root, observed.control_group)
+            if group_path not in inventory.children:
+                group_errors.append(f"{unit}: batch slice ControlGroup was not traversed")
+            group_errors.extend(detail for path, detail in ownership_conflicts.items()
+                                if path == group_path or group_path in path.parents)
+            for child, row in inventory.rows.items():
+                if child == observed.control_group or child.startswith(observed.control_group + "/"):
+                    group_errors.append(f"{unit}: {child}: {row.reason}")
+        if group_errors:
+            batch_groups[unit] = BatchObservation(
+                observed.declared_mib, None, observed.control_group, observed.members, group_errors,
+            )
+            findings.extend(group_errors)
+    return Snapshot(
+        datetime.now(timezone.utc).isoformat(), rows, paths, list(dict.fromkeys(findings)),
+        admission_findings, aliases, profile, batch_groups=batch_groups,
+        admission_cuts=tuple(cut for cut in (first, last) if cut is not None),
+    )
 
 
-def capture(spec: ObservationSpec, pauses: dict[str, WorkloadPause], root: Path = CGROUP_ROOT) -> Snapshot:
+def capture(
+    spec: ObservationSpec, pauses: dict[str, WorkloadPause], root: Path = CGROUP_ROOT, *,
+    profile: BatchProfile | None = None,
+) -> Snapshot:
     expected = {unit for unit, (category, _) in _declared_classes(spec).items()
                 if category in {"application", "batch"}}
     expected.update(unit for unit in pauses if unit.endswith(".service"))
     ports: set[int] = listener_ports() if any(pause.port is not None for pause in pauses.values()) else set()
-    return reconcile(spec, live_services(expected), pauses, root, ports)
+    if profile is None:
+        return reconcile(spec, live_services(expected), pauses, root, ports)
+    services, probes = _live_services(expected, profile)
+    return reconcile(spec, services, pauses, root, ports, profile=profile,
+                     slices=_live_slices(profile), template_probes=probes)
