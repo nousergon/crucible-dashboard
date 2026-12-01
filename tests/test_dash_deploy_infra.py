@@ -366,6 +366,14 @@ class TestInfraShellTests:
         # standing, which is the worse failure of the two.
         self._run("test_box_health_alert_lifecycle.sh")
 
+    def test_box_health_per_condition_identity(self) -> None:
+        # Guards per-condition identity on the critical tier
+        # (alpha-engine-config-I14071): a set-derived key re-opened a standing
+        # condition (root disk >=90%) every time an unrelated one came or went,
+        # and logged a false clear for it. Asserts a standing condition stays
+        # still_open under one key and only the ended one clears.
+        self._run("test_box_health_per_condition_identity.sh")
+
     def test_box_hygiene_vacuum_args(self):
         # Guards journald_effective_value() in box_hygiene.sh
         # (alpha-engine-config-I10612): the weekly vacuum used to be a

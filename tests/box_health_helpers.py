@@ -217,6 +217,9 @@ LIFECYCLE_FUNCTIONS = (
     "confirm_intersect",
     "emit_hygiene_envelope",
     "publish_page",
+    # The key rule publish_problems derives a set-derived identity with
+    # (split out for alpha-engine-config-I14071's per-condition publish).
+    "problem_set_dedup_key",
     "publish_problems",
     "publish_clears",
     "publish_channel_clear",
