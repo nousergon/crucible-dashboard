@@ -1,5 +1,5 @@
 [Unit]
-Description=Weekly disk-hygiene pass (package caches + journal) for the dashboard EC2
+Description=Daily disk-hygiene pass (package caches + journal) for the dashboard EC2
 After=network-online.target
 
 [Service]

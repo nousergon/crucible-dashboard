@@ -1,11 +1,24 @@
 #!/bin/bash
-# box_hygiene.sh — weekly disk-hygiene pass for the dashboard EC2.
+# box_hygiene.sh — daily disk-hygiene pass for the dashboard EC2.
 #
 # The 2026-07-11 outage (config#2227) was the root disk hitting 100% with no
 # single hog: package-manager caches (~2.4G npm+bun+pip) regrow on every
 # deploy, and uncapped journald had accumulated 535M. journald is now capped
 # by journald-size-cap.conf / zz-retention.conf (see below); this script
-# reclaims the cache classes on a weekly timer so steady-state stays flat.
+# reclaims the cache classes on a daily timer so steady-state stays flat.
+#
+# EVERY USER, NOT JUST ec2-user (alpha-engine-config-I14928). The root disk sat
+# at 88-98% from 2026-11-17 and paged critical from 2026-11-29. Measured on the
+# box 2026-11-30: /root/.cache/pip was 1.3 GB, plus ec2-user's node-gyp (184 MB)
+# and bun (97 MB) caches — this pass cleaned only ec2-user's npm/bun/pip/uv,
+# so root's pip cache (every deploy that pip-installs as root) regrew forever,
+# and node-gyp was never a class here at all. The pass now walks root and every
+# login account (uid >= 1000, see cache_users below) and clears the same
+# regenerable classes for each, as that user. It also runs daily rather than
+# weekly: a week of regrowth on a 32 GB root is the margin the box no longer has.
+# Service accounts with their own state directories (codex-review, uid < 1000)
+# are pruned by their owners' units (nous-ergon-ops codex-disk-prune), which
+# know when a lane is mid-run.
 #
 # Deliberately NOT touched: app checkouts, venvs, node_modules — those are
 # live deploy surfaces; reclaiming them is a deploy/eviction concern
@@ -22,9 +35,10 @@
 # SystemMaxUse=/MaxRetentionSec= wins, exactly as journald resolves it) so
 # raising the floor in one place is never silently overridden here.
 #
-# Runs as root (dnf + journal need it); user-level caches via runuser.
+# Runs as root (dnf + journal need it); other users' caches via runuser, so a
+# symlink planted in a user's home can never point a root `rm -rf` elsewhere.
 # Installed to /usr/local/bin by install-box-health.sh; scheduled by
-# box-hygiene.timer (weekly). Quiet-ish: per-step one-liners to the journal.
+# box-hygiene.timer (daily). Quiet-ish: per-step one-liners to the journal.
 set -uo pipefail
 
 log() { echo "box_hygiene: $*"; }
@@ -63,17 +77,53 @@ journald_effective_value() {
     printf '%s' "$value"
 }
 
+# cache_users < PASSWD_TEXT
+#   Prints `user<TAB>home` for every account whose package caches this pass
+#   clears: root, and every login account (uid >= 1000, never nfsnobody's
+#   65534) whose home is an absolute path other than "/". Pure function of
+#   stdin (`getent passwd` shape) so it is tested without a box
+#   (test_box_hygiene_cache_users.sh).
+cache_users() {
+    awk -F: '($3 == 0 || ($3 >= 1000 && $3 != 65534)) && $6 ~ /^\// && $6 != "/" { print $1 "\t" $6 }'
+}
+
+# The regenerable cache classes cleared for each user, relative to $HOME:
+# pip, uv, node-gyp (node headers, refetched on demand), bun's install cache
+# and npm's content cache. Nothing here is a venv, a node_modules or a checkout.
+USER_CACHE_DIRS=(.cache/pip .cache/uv .cache/node-gyp .bun/install/cache .npm/_cacache)
+
+# clear_user_caches USER HOME — as USER, so nothing is removed with root's
+# authority inside a home root does not own. One line per user to the journal.
+clear_user_caches() {
+    local user="$1" home="$2" freed_kb
+    [ -d "$home" ] || return 0
+    local script='h="$1"; shift; t=0
+        for rel in "$@"; do
+            d="$h/$rel"
+            [ -d "$d" ] && [ ! -L "$d" ] || continue
+            k=$(du -sk -- "$d" 2>/dev/null | cut -f1)
+            rm -rf -- "$d" 2>/dev/null && t=$((t + ${k:-0}))
+        done
+        echo "$t"'
+    if [ "$user" = root ]; then
+        freed_kb=$(bash -c "$script" _ "$home" "${USER_CACHE_DIRS[@]}")
+    else
+        freed_kb=$(runuser -u "$user" -- bash -c "$script" _ "$home" "${USER_CACHE_DIRS[@]}" 2>/dev/null)
+    fi
+    log "caches cleared for $user ($home): $(( ${freed_kb:-0} / 1024 ))MB"
+}
+
 before_kb=$(df --output=avail / | tail -1 | tr -dc '0-9')
 
-# npm + bun + pip/uv caches (ec2-user). Each step is independent — one
-# missing tool must not abort the rest (set -e intentionally absent; the
-# recording surface is the per-step journal line).
+# npm's own cache index for ec2-user (the deploy user), then every user's cache
+# classes. Each step is independent — one missing tool must not abort the rest
+# (set -e intentionally absent; the recording surface is the per-step line).
 runuser -u ec2-user -- bash -c 'npm cache clean --force >/dev/null 2>&1' \
     && log "npm cache cleaned" || log "npm cache clean skipped/failed"
-runuser -u ec2-user -- bash -c 'rm -rf "$HOME/.bun/install/cache"/*' \
-    && log "bun cache cleared" || log "bun cache clear skipped/failed"
-runuser -u ec2-user -- bash -c 'python3 -m pip cache purge >/dev/null 2>&1; rm -rf "$HOME/.cache/pip" "$HOME/.cache/uv"' \
-    && log "pip/uv caches cleared" || log "pip/uv cache clear skipped/failed"
+while IFS=$'\t' read -r _user _home; do
+    [ -n "$_user" ] || continue
+    clear_user_caches "$_user" "$_home"
+done < <(getent passwd | cache_users)
 
 dnf clean all >/dev/null 2>&1 && log "dnf cache cleaned" || log "dnf clean failed"
 
