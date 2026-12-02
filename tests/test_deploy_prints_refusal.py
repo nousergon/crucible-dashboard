@@ -4,7 +4,6 @@ deploy.yml only shows the SSM command's stdout; the checkers write to the box's
 deploy log. fail() must echo this run's refusal lines, and nothing else from
 that log.
 """
-import re
 import subprocess
 from pathlib import Path
 
