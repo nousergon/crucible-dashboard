@@ -382,6 +382,13 @@ class TestInfraShellTests:
         # elsewhere — it threw away 626MB of history on 2026-09-13.
         self._run("test_box_hygiene_vacuum_args.sh")
 
+    def test_box_hygiene_cache_users(self) -> None:
+        # Guards cache_users()/clear_user_caches() in box_hygiene.sh
+        # (alpha-engine-config-I14928): the pass cleared ec2-user's caches
+        # only, so root's 1.3 GB pip cache and every node-gyp cache regrew
+        # unbounded while the 32 GB root sat at 88-98%.
+        self._run("test_box_hygiene_cache_users.sh")
+
     def test_deploy_auto_revert(self):
         # T1-3: health checks existed but nothing rolled the box back, so a bad
         # merge left it broken until a human noticed (config-I5250 gap 3).

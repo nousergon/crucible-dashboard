@@ -180,6 +180,6 @@ systemctl enable --now box-state-backup.timer
 
 echo ""
 echo "box-health installed and enabled (runs every 10 min)."
-echo "box-hygiene installed and enabled (weekly, Sun 09:20 UTC)."
+echo "box-hygiene installed and enabled (daily, 09:20 UTC)."
 echo "  Verify:  systemctl list-timers box-health.timer box-hygiene.timer"
 echo "  Run now: sudo systemctl start box-health.service"
