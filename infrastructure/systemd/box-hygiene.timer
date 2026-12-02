@@ -1,13 +1,14 @@
 [Unit]
-Description=Run the dashboard EC2 disk-hygiene pass weekly
+Description=Run the dashboard EC2 disk-hygiene pass daily
 # NO Requires=<unit>.service here (alpha-engine-config-I9000) — Requires= in a
 # timer's [Unit] is a START dependency, so `enable --now <timer>` in an
 # installer also starts the service. Binding is by `Unit=`/same basename.
 
 [Timer]
-# Sunday 09:20 UTC — after the Saturday weekly pipeline is long done, before
-# the Monday preopen chain. Catch up a missed slot if the box was down.
-OnCalendar=Sun *-*-* 09:20:00 UTC
+# Daily 09:20 UTC (weekly on Sundays until alpha-engine-config-I14928: a week of
+# cache regrowth was enough to hold a 32 GB root above 90%). Outside US market
+# hours and the nightly Codex window. Catch up a missed slot if the box was down.
+OnCalendar=*-*-* 09:20:00 UTC
 Persistent=true
 Unit=box-hygiene.service
 

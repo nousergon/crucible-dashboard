@@ -1092,8 +1092,9 @@ timers:
       means per-call cost attribution stops accruing, and that is invisible
       until someone asks what a lane cost.
   - unit: box-hygiene.timer
-    max_staleness: 8d
-    note: weekly Sun 09:20 UTC; one full missed week is the signal
+    max_staleness: 2d
+    note: daily 09:20 UTC (weekly until alpha-engine-config-I14928); a second
+          consecutive missed day is the signal
   - unit: reboot-if-needed.timer
     max_staleness: 8d
     note: weekly Sun 07:00 UTC. Persistent=false, so a box down at 07:00 skips
