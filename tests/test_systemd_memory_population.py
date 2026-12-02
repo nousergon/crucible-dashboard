@@ -363,3 +363,91 @@ def test_active_maintenance_requires_matching_cap_and_loaded_active_unit(root, m
     properties["ActiveState"] = "inactive"
     assert "not already active" in budget.maintenance_findings(spec, ["app.service"], {})[0]
     assert "outside" in budget.maintenance_findings(spec, ["unknown.service"], {})[0]
+
+
+# Running work counts as measured load (alpha-engine-config-I15079, option A).
+
+def busy_box(root, system_mib=100):
+    # Synthetic parents carry the hierarchical totals the kernel would report.
+    cgroup(root, "/system.slice", anon=system_mib, swap=0, processes="")
+    cgroup(root, "/system.slice/app.service")
+    cgroup(root, "/system.slice/dash-deploy-19386f6a29a3.scope", anon=60, swap=0)
+    cgroup(root, "/user.slice", anon=15, swap=0, processes="")
+    cgroup(root, "/user.slice/user-1000.slice", processes="")
+    cgroup(root, "/user.slice/user-1000.slice/user@1000.service", anon=10, swap=0)
+    cgroup(root, "/user.slice/user-1000.slice/session-c1604.scope", anon=5, swap=0)
+    return {
+        "app.service": service("app.service", "/system.slice/app.service"),
+        "user@1000.service": service("user@1000.service", "/user.slice/user-1000.slice/user@1000.service"),
+    }
+
+
+def test_deploy_scope_and_login_sessions_are_load_not_refusals(root):
+    services = busy_box(root)
+    snapshot = memory.reconcile(SPEC, services, {}, root)
+    assert snapshot.findings == []
+    assert snapshot.admission_findings == []
+    assert snapshot.rows["/system.slice/dash-deploy-19386f6a29a3.scope"].classification == "load"
+    assert snapshot.rows["/user.slice/user-1000.slice"].classification == "load"
+    assert snapshot.rows["user@1000.service"].classification == "load"
+    # The outer slices are read once each; the running load is inside them.
+    assert snapshot.admission_working_set_bytes == (100 + 15) * MIB
+
+
+def test_running_load_still_has_to_fit_the_headroom(root):
+    services = busy_box(root, system_mib=440)
+    cgroup(root, "/system.slice/dash-deploy-19386f6a29a3.scope", anon=400, swap=0)
+    snapshot = memory.reconcile(SPEC, services, {}, root)
+    spec = {**SPEC, "ram_mb": 512, "reserve_fraction": 0.15,
+            "max_steady_state_fraction": 0.5, "max_overcommit_ratio": 2.0}
+    assert any("T1-8" in item for item in budget.admission_findings(spec, snapshot, 512))
+
+
+@pytest.mark.parametrize("stray", [
+    "/system.slice/run-u42.scope",
+    "/system.slice/dash-deploy-NOTHEX.scope",
+    "/user.slice/user-1000.slice/stray.scope",
+])
+def test_work_outside_a_declared_place_still_refuses(root, stray):
+    services = busy_box(root)
+    cgroup(root, stray, anon=1)
+    snapshot = memory.reconcile(SPEC, services, {}, root)
+    assert any("stray" in f or "run-u42" in f or "NOTHEX" in f for f in snapshot.findings)
+    assert snapshot.admission_working_set_bytes is None
+
+
+def test_login_load_may_change_population_between_samples(root, monkeypatch):
+    services = busy_box(root)
+    session = root / "user.slice/user-1000.slice/session-c1604.scope"
+    user = root / "user.slice/user-1000.slice/user@1000.service"
+    real_read = memory.read_working_set
+
+    def logout(path):
+        if path.name == "app.service":
+            (session / "cgroup.events").write_text("populated 0\n")
+            (user / "cgroup.events").write_text("populated 0\n")
+        return real_read(path)
+
+    monkeypatch.setattr(memory, "read_working_set", logout)
+    assert memory.reconcile(SPEC, services, {}, root).findings == []
+
+
+def test_manager_scope_fork_that_settles_is_not_a_refusal(root, monkeypatch):
+    scope = cgroup(root, "/init.scope", processes="1")
+    app = cgroup(root, "/app.service")
+    real_read = memory.read_working_set
+    real_settle = memory._settled_processes
+
+    def forks(path):
+        if path == app:
+            (scope / "cgroup.procs").write_text("1 999")
+        return real_read(path)
+
+    def settles(path, direct, permitted):
+        (scope / "cgroup.procs").write_text("1")
+        return real_settle(path, direct, permitted)
+
+    monkeypatch.setattr(memory, "read_working_set", forks)
+    monkeypatch.setattr(memory, "_settled_processes", settles)
+    snapshot = memory.reconcile(SPEC, {"app.service": service("app.service", "/app.service")}, {}, root)
+    assert snapshot.findings == []

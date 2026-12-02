@@ -738,3 +738,45 @@ def test_installed_health_uses_shared_headroom_and_exposes_membership(environmen
     assert reports[0]["status"] == fleet_check_result.STATUS_ERROR
     assert "160 MiB required against 152 MiB available" in details["batch headroom"]
     assert "job.service" in details["jobs.slice"]
+
+
+# Running batch members are load inside the slice reserve (alpha-engine-config-I15079, option A).
+
+def test_member_that_started_after_listing_is_covered_by_the_slice(environment, tmp_path):
+    root, services, _ = environment
+    services["job.service"] = service("job.service")  # listed between runs, no ControlGroup
+    snapshot = reconcile(environment, tmp_path)
+    assert snapshot.findings == []
+    assert budget.admission_findings(SPEC, snapshot, 500) == []
+
+
+def test_member_starting_or_exiting_between_samples_is_not_a_refusal(environment, tmp_path, monkeypatch):
+    root, _, _ = environment
+    job = root / "jobs.slice/job.service"
+    real_read = memory.read_working_set
+
+    def churn(path):
+        if path.name == "app.service":
+            (job / "cgroup.events").write_text("populated 0\n")
+            cgroup(root, r"/jobs.slice/example@night.service", pids="77")
+        return real_read(path)
+
+    monkeypatch.setattr(memory, "read_working_set", churn)
+    snapshot = reconcile(environment, tmp_path)
+    assert snapshot.findings == []
+    assert snapshot.admission_working_set_bytes is not None
+
+
+def test_undeclared_cgroup_appearing_in_the_slice_still_refuses(environment, tmp_path, monkeypatch):
+    root, _, _ = environment
+    real_read = memory.read_working_set
+
+    def stray(path):
+        if path.name == "app.service":
+            cgroup(root, "/jobs.slice/stray.service", pids="78")
+        return real_read(path)
+
+    monkeypatch.setattr(memory, "read_working_set", stray)
+    snapshot = reconcile(environment, tmp_path)
+    assert any("children changed" in item for item in snapshot.findings)
+    assert budget.admission_findings(SPEC, snapshot, 500)

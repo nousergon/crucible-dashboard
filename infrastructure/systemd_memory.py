@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import subprocess
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -33,6 +34,31 @@ _SLICE_LIMITS = (
 _INACTIVE = {"inactive", "failed"}
 _STOPPED_SUBSTATES = {"exited", "dead"}
 _LOCAL_UNITS = ("/etc/systemd/system/", "/run/systemd/system/", "/usr/local/lib/systemd/system/")
+# Running work is measured load, not a reason to refuse (Brian, 2026-12-02,
+# alpha-engine-config-I15079 option A). The box is never quiet: the deploy runs
+# in its own scope, an operator may be logged in, and batch jobs start on their
+# timers. Their memory is read through the enclosing outer slice like any other
+# load and must fit the headroom. Anything outside these declared places still
+# refuses as unowned.
+_DEPLOY_SCOPE = re.compile(r"/system\.slice/dash-deploy-[0-9a-f]{7,40}\.scope")
+_LOGIN_SLICE = re.compile(r"/user\.slice/user-[0-9]+\.slice")
+_LOGIN_CHILD = re.compile(r"user@[0-9]+\.service|session-[A-Za-z0-9]+\.scope")
+_SETTLE_ATTEMPTS = 5
+_SETTLE_DELAY_S = 0.1
+
+
+def _load_kind(group: str) -> str | None:
+    """Name the declared place of running work a cgroup belongs to, if any."""
+    if _DEPLOY_SCOPE.fullmatch(group):
+        return "deploy scope counted as measured load"
+    if _LOGIN_SLICE.fullmatch(group):
+        return "login sessions counted as measured load"
+    return None
+
+
+def _in_login_slice(control_group: str) -> bool:
+    parts = control_group.split("/")
+    return len(parts) >= 4 and bool(_LOGIN_SLICE.fullmatch("/".join(parts[:3])))
 
 
 class _BudgetLimits(TypedDict, total=False):
@@ -361,6 +387,21 @@ def _direct_processes(path: Path) -> set[int]:
     return {int(pid) for pid in (path / "cgroup.procs").read_text().split()}
 
 
+def _settled_processes(path: Path, direct: set[int], permitted: set[int]) -> set[int]:
+    """Re-read briefly while extra processes are present.
+
+    systemd forks a unit's first process in its own scope and moves it a moment
+    later, so a manager scope can show a stranger for a few milliseconds. A
+    process that is still there after the last re-read is returned and refused.
+    """
+    for _ in range(_SETTLE_ATTEMPTS):
+        if not direct - permitted:
+            break
+        time.sleep(_SETTLE_DELAY_S)
+        direct = _direct_processes(path)
+    return direct
+
+
 def _verify_root_processes(direct: set[int]) -> None:
     # Kernel threads and PID 1 can reside at the cgroup root. Any
     # other userspace process there has no managed service owner.
@@ -430,6 +471,16 @@ class _CgroupInventory:
     children: dict[Path, dict[Path, int]] = field(default_factory=dict)
     permitted_pids: dict[Path, set[int]] = field(default_factory=dict)
     empty_leaves: set[Path] = field(default_factory=set)
+    member_groups: dict[Path, BatchGroup] = field(default_factory=dict)
+
+    def declared_member(self, path: Path) -> bool:
+        group = self.member_groups.get(path.parent)
+        return group is not None and group.member_for(path.name) is not None
+
+    def undeclared_children(self, path: Path, children: dict[Path, int]) -> dict[Path, int]:
+        """Children compared across samples. Declared members of a bounded batch
+        slice start and stop on their timers inside its reserved ceiling."""
+        return {child: inode for child, inode in children.items() if not self.declared_member(child)}
 
     def group(self, path: Path) -> str:
         return "/" if path == self.root else "/" + path.relative_to(self.root).as_posix()
@@ -499,22 +550,46 @@ class _CgroupInventory:
             try:
                 if path == self.root:
                     _verify_root_processes(_direct_processes(path))
-                elif path in self.permitted_pids and _direct_processes(path) - self.permitted_pids[path]:
-                    raise ValueError("unowned processes appeared during ownership reconciliation")
-                if _child_cgroups(path) != initial:
+                elif path in self.permitted_pids:
+                    permitted = self.permitted_pids[path]
+                    if _settled_processes(path, _direct_processes(path), permitted) - permitted:
+                        raise ValueError("unowned processes appeared during ownership reconciliation")
+                current = self.undeclared_children(path, _child_cgroups(path))
+                if current != self.undeclared_children(path, initial):
                     raise ValueError("cgroup children changed during ownership reconciliation")
             except (OSError, ValueError, IndexError) as error:
                 self.record_error(path, error)
 
 
-def _unowned_cgroups(root: Path, owners: set[Path], bounded_slices: set[Path]) -> _CgroupInventory:
+def _unowned_cgroups(
+    root: Path, owners: set[Path], bounded_slices: set[Path],
+    member_groups: dict[Path, BatchGroup] | None = None,
+) -> _CgroupInventory:
     """Verify process ownership separately from hierarchical memory accounting."""
-    inventory = _CgroupInventory(root)
+    inventory = _CgroupInventory(root, member_groups={
+        path: group for path, group in (member_groups or {}).items() if path in bounded_slices
+    })
+    load_paths: set[Path] = set()
     pending = [root]
     while pending:
         path = pending.pop()
         group = inventory.group(path)
         try:
+            if path != root and path not in owners and inventory.declared_member(path):
+                # A declared member that started after systemd was listed. The
+                # bounded slice's ceiling already reserves its memory.
+                continue
+            load = None if path == root else _load_kind(group)
+            if load is not None:
+                if load.startswith("login"):
+                    unknown = sorted(child.name for child in _child_cgroups(path)
+                                     if not _LOGIN_CHILD.fullmatch(child.name))
+                    if unknown:
+                        raise ValueError(f"undeclared cgroup in login slice: {unknown[0]}")
+                observed = read_working_set(path)
+                inventory.rows[group] = Observation("load", "observed", group, observed, None, load)
+                load_paths.add(path)
+                continue
             children = _child_cgroups(path)
             inventory.children[path] = children
             pending.extend(child for child in children if child not in owners)
@@ -522,6 +597,8 @@ def _unowned_cgroups(root: Path, owners: set[Path], bounded_slices: set[Path]) -
             if path == root:
                 _verify_root_processes(direct)
                 continue
+            if group == "/init.scope" and 1 in direct and not children:
+                direct = _settled_processes(path, direct, {1})
             if group == "/init.scope" and direct == {1} and not children:
                 inventory.permitted_pids[path] = {1}  # the systemd manager itself
                 continue
@@ -543,6 +620,8 @@ def _unowned_cgroups(root: Path, owners: set[Path], bounded_slices: set[Path]) -
         except (OSError, ValueError, IndexError) as error:
             inventory.record_or_drop(path, error)
     for path in sorted((inventory.children.keys() | owners) - {root}):
+        if any(parent in load_paths or parent in inventory.member_groups for parent in path.parents):
+            continue  # Running work in a declared place may start or stop between samples.
         try:
             value = _counter(path / "cgroup.events", "populated")
             if value not in {0, 1}:
@@ -803,7 +882,12 @@ def reconcile(
             profile, slices or {}, services, classes, root, owners, template_probes, probes,
         )
     bounded = {proof[0] for unit, proof in proofs.items() if proof and not batch_groups[unit].findings}
-    inventory = _unowned_cgroups(root, set(owners), bounded)
+    member_groups: dict[Path, BatchGroup] = {}
+    for batch_group in profile.groups if profile is not None else ():
+        proof = proofs.get(batch_group.unit)
+        if proof is not None:
+            member_groups[proof[0]] = batch_group
+    inventory = _unowned_cgroups(root, set(owners), bounded, member_groups)
     applications = {
         path for path, unit in owners.items()
         if any(classes.get(alias, ("", None))[0] == "application" for alias in unique[unit].names)
@@ -842,6 +926,8 @@ def reconcile(
         category, reason = classes[declared[0]] if declared else ("unclassified", None)
         if category == "unclassified" and unit in qualified:
             category = "batch"
+        if category == "unclassified" and _in_login_slice(service.group):
+            category, reason = "load", "login session counted as measured load"
         live_max = service.memory_max or None
         group = service.group or None
         path = paths.get(unit)
