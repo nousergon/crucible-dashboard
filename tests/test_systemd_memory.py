@@ -133,3 +133,27 @@ def test_permission_error_keeps_the_finding_even_for_a_stopped_oneshot(root, mon
     assert snapshot.application_bytes is None
     assert any(f.startswith(f"{JOB}: working set unreadable") and "Permission denied" in f
                for f in snapshot.findings)
+
+
+@pytest.mark.parametrize("state", [("deactivating", "stop-sigterm"), ("deactivating", "final-sigterm"),
+                                   ("failed", "failed")])
+def test_oneshot_torn_down_or_restarting_after_listing_is_between_runs(root, state):
+    # 2026-12-02 03:05Z: the cgroup was gone but systemd still said deactivating,
+    # which paged emit-service-memory as an incomplete sample.
+    snapshot = memory.reconcile(SPEC, units(service(JOB, JOB_GROUP, kind="oneshot")), {}, root,
+                                unit_state=lambda _unit: state)
+    assert snapshot.findings == []
+    assert snapshot.rows[JOB].state == "between-runs"
+
+
+def test_deactivating_application_without_a_cgroup_still_needs_its_pause_verified(root):
+    group = "/system.slice/worker.service"
+    spec: memory.ObservationSpec = {"services": [
+        {"unit": "app.service", "memory_high": "80M", "memory_max": "100M"},
+        {"unit": "worker.service", "memory_high": "80M", "memory_max": "100M"},
+    ]}
+    services = {"app.service": service("app.service", APP_GROUP),
+                "worker.service": service("worker.service", group)}
+    snapshot = memory.reconcile(spec, services, {}, root,
+                                unit_state=lambda _unit: ("deactivating", "stop-sigterm"))
+    assert any(f.startswith("worker.service: application has no cgroup") for f in snapshot.findings)

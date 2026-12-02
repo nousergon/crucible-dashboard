@@ -32,7 +32,10 @@ _SLICE_LIMITS = (
     ("MemorySwapMax", "memory.swap.max"),
 )
 _INACTIVE = {"inactive", "failed"}
-_STOPPED_SUBSTATES = {"exited", "dead"}
+_STOPPED_SUBSTATES = {"exited", "dead", "failed"}
+# ActiveState values systemd reports while a unit's cgroup is being torn down or
+# has just been. The cgroup is already gone, so the unit holds no memory.
+_STOPPING_ACTIVE = {"deactivating"}
 _LOCAL_UNITS = ("/etc/systemd/system/", "/run/systemd/system/", "/usr/local/lib/systemd/system/")
 # Running work is measured load, not a reason to refuse (Brian, 2026-12-02,
 # alpha-engine-config-I15079 option A). The box is never quiet: the deploy runs
@@ -452,7 +455,12 @@ def _stopped_after_listing(
         active, substate = unit_state(service.unit)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return None
-    if active != "inactive" and substate not in _STOPPED_SUBSTATES:
+    if active in _STOPPING_ACTIVE:
+        # Measured 2026-12-02 03:05Z (claude-credit-worker.service): systemd still
+        # reported the unit as deactivating after its cgroup was removed. It has
+        # stopped using memory; record it as stopped rather than as a gap.
+        active, substate = "inactive", "dead"
+    elif active not in _INACTIVE and substate not in _STOPPED_SUBSTATES:
         return None
     return replace(service, active=active, substate=substate, group="", main_pid=0)
 
