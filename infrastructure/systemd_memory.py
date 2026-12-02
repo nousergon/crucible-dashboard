@@ -6,7 +6,9 @@ import os
 import re
 import shlex
 import subprocess
-from dataclasses import dataclass, field
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypedDict
@@ -30,7 +32,33 @@ _SLICE_LIMITS = (
     ("MemorySwapMax", "memory.swap.max"),
 )
 _INACTIVE = {"inactive", "failed"}
+_STOPPED_SUBSTATES = {"exited", "dead"}
 _LOCAL_UNITS = ("/etc/systemd/system/", "/run/systemd/system/", "/usr/local/lib/systemd/system/")
+# Running work is measured load, not a reason to refuse (Brian, 2026-12-02,
+# alpha-engine-config-I15079 option A). The box is never quiet: the deploy runs
+# in its own scope, an operator may be logged in, and batch jobs start on their
+# timers. Their memory is read through the enclosing outer slice like any other
+# load and must fit the headroom. Anything outside these declared places still
+# refuses as unowned.
+_DEPLOY_SCOPE = re.compile(r"/system\.slice/dash-deploy-[0-9a-f]{7,40}\.scope")
+_LOGIN_SLICE = re.compile(r"/user\.slice/user-[0-9]+\.slice")
+_LOGIN_CHILD = re.compile(r"user@[0-9]+\.service|session-[A-Za-z0-9]+\.scope")
+_SETTLE_ATTEMPTS = 5
+_SETTLE_DELAY_S = 0.1
+
+
+def _load_kind(group: str) -> str | None:
+    """Name the declared place of running work a cgroup belongs to, if any."""
+    if _DEPLOY_SCOPE.fullmatch(group):
+        return "deploy scope counted as measured load"
+    if _LOGIN_SLICE.fullmatch(group):
+        return "login sessions counted as measured load"
+    return None
+
+
+def _in_login_slice(control_group: str) -> bool:
+    parts = control_group.split("/")
+    return len(parts) >= 4 and bool(_LOGIN_SLICE.fullmatch("/".join(parts[:3])))
 
 
 class _BudgetLimits(TypedDict, total=False):
@@ -359,6 +387,21 @@ def _direct_processes(path: Path) -> set[int]:
     return {int(pid) for pid in (path / "cgroup.procs").read_text().split()}
 
 
+def _settled_processes(path: Path, direct: set[int], permitted: set[int]) -> set[int]:
+    """Re-read briefly while extra processes are present.
+
+    systemd forks a unit's first process in its own scope and moves it a moment
+    later, so a manager scope can show a stranger for a few milliseconds. A
+    process that is still there after the last re-read is returned and refused.
+    """
+    for _ in range(_SETTLE_ATTEMPTS):
+        if not direct - permitted:
+            break
+        time.sleep(_SETTLE_DELAY_S)
+        direct = _direct_processes(path)
+    return direct
+
+
 def _verify_root_processes(direct: set[int]) -> None:
     # Kernel threads and PID 1 can reside at the cgroup root. Any
     # other userspace process there has no managed service owner.
@@ -370,6 +413,48 @@ def _verify_root_processes(direct: set[int]) -> None:
         flags = int(proc_stat.rsplit(")", 1)[1].split()[6])
         if not flags & 0x00200000:  # Linux PF_KTHREAD
             raise ValueError("unowned userspace process at the cgroup root")
+
+
+def _vanished(path: Path) -> bool:
+    """True only when the path is confirmed absent, never on another read error."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _unit_state(unit: str) -> tuple[str, str]:
+    """Re-read one unit's ActiveState and SubState from systemd."""
+    shown = _show_properties({unit}, ("Id", "ActiveState", "SubState"))
+    if len(shown) != 1 or shown[0].get("Id") != unit or not shown[0].get("ActiveState"):
+        raise ValueError(f"{unit}: systemd returned no state on re-check")
+    return shown[0]["ActiveState"], shown[0].get("SubState", "")
+
+
+def _stopped_after_listing(
+    service: Service, path: Path, error: Exception,
+    unit_state: Callable[[str], tuple[str, str]] | None,
+) -> Service | None:
+    """Return the stopped unit when its cgroup vanished because the unit exited.
+
+    A short-lived unit can be listed with a ControlGroup and exit before its
+    memory is read. Its cgroup is then gone and it uses no memory, so it is the
+    same as a unit listed without a cgroup. Any other failure returns None and
+    keeps its finding: another error, a cgroup that still exists, a unit that
+    is still running, or a state systemd cannot confirm.
+    """
+    if unit_state is None or not isinstance(error, FileNotFoundError) or not _vanished(path):
+        return None
+    try:
+        active, substate = unit_state(service.unit)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
+    if active != "inactive" and substate not in _STOPPED_SUBSTATES:
+        return None
+    return replace(service, active=active, substate=substate, group="", main_pid=0)
 
 
 def _child_cgroups(path: Path) -> dict[Path, int]:
@@ -386,6 +471,16 @@ class _CgroupInventory:
     children: dict[Path, dict[Path, int]] = field(default_factory=dict)
     permitted_pids: dict[Path, set[int]] = field(default_factory=dict)
     empty_leaves: set[Path] = field(default_factory=set)
+    member_groups: dict[Path, BatchGroup] = field(default_factory=dict)
+
+    def declared_member(self, path: Path) -> bool:
+        group = self.member_groups.get(path.parent)
+        return group is not None and group.member_for(path.name) is not None
+
+    def undeclared_children(self, path: Path, children: dict[Path, int]) -> dict[Path, int]:
+        """Children compared across samples. Declared members of a bounded batch
+        slice start and stop on their timers inside its reserved ceiling."""
+        return {child: inode for child, inode in children.items() if not self.declared_member(child)}
 
     def group(self, path: Path) -> str:
         return "/" if path == self.root else "/" + path.relative_to(self.root).as_posix()
@@ -394,6 +489,20 @@ class _CgroupInventory:
         group = self.group(path)
         self.findings.append(f"{group}: cgroup inventory or memory unreadable: {error}")
         self.rows[group] = Observation("unowned", "unmeasured", group, None, None, str(error))
+
+    def record_or_drop(self, path: Path, error: Exception) -> None:
+        """Forget a cgroup removed after it was listed. It holds no memory.
+
+        The parent's child list is still compared in verify(), so a cgroup
+        that disappears after its parent was scanned is still reported there.
+        """
+        if not isinstance(error, FileNotFoundError) or not _vanished(path):
+            self.record_error(path, error)
+            return
+        self.children.pop(path, None)
+        self.permitted_pids.pop(path, None)
+        self.empty_leaves.discard(path)
+        self.rows.pop(self.group(path), None)
 
     def retained_leaf(self, path: Path, observed: int) -> None:
         if _counter(path / "cgroup.events", "populated") != 0:
@@ -441,22 +550,46 @@ class _CgroupInventory:
             try:
                 if path == self.root:
                     _verify_root_processes(_direct_processes(path))
-                elif path in self.permitted_pids and _direct_processes(path) - self.permitted_pids[path]:
-                    raise ValueError("unowned processes appeared during ownership reconciliation")
-                if _child_cgroups(path) != initial:
+                elif path in self.permitted_pids:
+                    permitted = self.permitted_pids[path]
+                    if _settled_processes(path, _direct_processes(path), permitted) - permitted:
+                        raise ValueError("unowned processes appeared during ownership reconciliation")
+                current = self.undeclared_children(path, _child_cgroups(path))
+                if current != self.undeclared_children(path, initial):
                     raise ValueError("cgroup children changed during ownership reconciliation")
             except (OSError, ValueError, IndexError) as error:
                 self.record_error(path, error)
 
 
-def _unowned_cgroups(root: Path, owners: set[Path], bounded_slices: set[Path]) -> _CgroupInventory:
+def _unowned_cgroups(
+    root: Path, owners: set[Path], bounded_slices: set[Path],
+    member_groups: dict[Path, BatchGroup] | None = None,
+) -> _CgroupInventory:
     """Verify process ownership separately from hierarchical memory accounting."""
-    inventory = _CgroupInventory(root)
+    inventory = _CgroupInventory(root, member_groups={
+        path: group for path, group in (member_groups or {}).items() if path in bounded_slices
+    })
+    load_paths: set[Path] = set()
     pending = [root]
     while pending:
         path = pending.pop()
         group = inventory.group(path)
         try:
+            if path != root and path not in owners and inventory.declared_member(path):
+                # A declared member that started after systemd was listed. The
+                # bounded slice's ceiling already reserves its memory.
+                continue
+            load = None if path == root else _load_kind(group)
+            if load is not None:
+                if load.startswith("login"):
+                    unknown = sorted(child.name for child in _child_cgroups(path)
+                                     if not _LOGIN_CHILD.fullmatch(child.name))
+                    if unknown:
+                        raise ValueError(f"undeclared cgroup in login slice: {unknown[0]}")
+                observed = read_working_set(path)
+                inventory.rows[group] = Observation("load", "observed", group, observed, None, load)
+                load_paths.add(path)
+                continue
             children = _child_cgroups(path)
             inventory.children[path] = children
             pending.extend(child for child in children if child not in owners)
@@ -464,6 +597,8 @@ def _unowned_cgroups(root: Path, owners: set[Path], bounded_slices: set[Path]) -
             if path == root:
                 _verify_root_processes(direct)
                 continue
+            if group == "/init.scope" and 1 in direct and not children:
+                direct = _settled_processes(path, direct, {1})
             if group == "/init.scope" and direct == {1} and not children:
                 inventory.permitted_pids[path] = {1}  # the systemd manager itself
                 continue
@@ -483,15 +618,17 @@ def _unowned_cgroups(root: Path, owners: set[Path], bounded_slices: set[Path]) -
             if not children:
                 inventory.empty_leaves.add(path)
         except (OSError, ValueError, IndexError) as error:
-            inventory.record_error(path, error)
+            inventory.record_or_drop(path, error)
     for path in sorted((inventory.children.keys() | owners) - {root}):
+        if any(parent in load_paths or parent in inventory.member_groups for parent in path.parents):
+            continue  # Running work in a declared place may start or stop between samples.
         try:
             value = _counter(path / "cgroup.events", "populated")
             if value not in {0, 1}:
                 raise ValueError("invalid cgroup population")
             inventory.populations[path] = value
         except (OSError, ValueError) as error:
-            inventory.record_error(path, error)
+            inventory.record_or_drop(path, error)
     return inventory
 
 
@@ -547,7 +684,12 @@ def _slice_path(
         (live.memory_max, group.memory_max_mib * MIB),
         (live.memory_swap_max, group.memory_swap_max_mib * MIB),
     )
-    for (prop, _), (loaded, wanted) in zip(_SLICE_LIMITS, limits, strict=True):
+    # No zip(strict=True): install-resource-limits.sh runs this under the box's
+    # system python3, which is older than 3.10, and the TypeError there refused
+    # every dashboard deploy (alpha-engine-config-I14284).
+    if len(limits) != len(_SLICE_LIMITS):
+        raise ValueError("slice limit table and readings differ in length")
+    for (prop, _), (loaded, wanted) in zip(_SLICE_LIMITS, limits):
         if loaded != str(wanted):
             errors.append(f"{group.unit}: loaded {prop} {loaded!r} differs from {wanted} bytes")
     try:
@@ -562,7 +704,7 @@ def _slice_path(
         return None
     if not live.group:
         errors.append(f"{group.unit}: ControlGroup is unassigned but {expected} exists")
-    for (_, filename), (_, wanted) in zip(_SLICE_LIMITS, limits, strict=True):
+    for (_, filename), (_, wanted) in zip(_SLICE_LIMITS, limits):
         try:
             actual = _counter(path / filename)
         except (OSError, ValueError) as error:
@@ -687,8 +829,13 @@ def reconcile(
     root: Path = CGROUP_ROOT, ports: set[int] | None = None, *,
     profile: BatchProfile | None = None, slices: dict[str, Slice] | None = None,
     template_probes: dict[str, str] | None = None,
+    unit_state: Callable[[str], tuple[str, str]] | None = None,
 ) -> Snapshot:
-    """Report coverage and working set. Every incomplete snapshot blocks admission."""
+    """Report coverage and working set. Every incomplete snapshot blocks admission.
+
+    `unit_state` re-reads a unit whose cgroup vanished before its memory was
+    read. Without it, that unit keeps its finding.
+    """
     classes = _declared_classes(spec)
     findings: list[str] = []
     rows: dict[str, Observation] = {}
@@ -735,7 +882,12 @@ def reconcile(
             profile, slices or {}, services, classes, root, owners, template_probes, probes,
         )
     bounded = {proof[0] for unit, proof in proofs.items() if proof and not batch_groups[unit].findings}
-    inventory = _unowned_cgroups(root, set(owners), bounded)
+    member_groups: dict[Path, BatchGroup] = {}
+    for batch_group in profile.groups if profile is not None else ():
+        proof = proofs.get(batch_group.unit)
+        if proof is not None:
+            member_groups[proof[0]] = batch_group
+    inventory = _unowned_cgroups(root, set(owners), bounded, member_groups)
     applications = {
         path for path, unit in owners.items()
         if any(classes.get(alias, ("", None))[0] == "application" for alias in unique[unit].names)
@@ -774,6 +926,8 @@ def reconcile(
         category, reason = classes[declared[0]] if declared else ("unclassified", None)
         if category == "unclassified" and unit in qualified:
             category = "batch"
+        if category == "unclassified" and _in_login_slice(service.group):
+            category, reason = "load", "login session counted as measured load"
         live_max = service.memory_max or None
         group = service.group or None
         path = paths.get(unit)
@@ -802,14 +956,18 @@ def reconcile(
             try:
                 working = read_working_set(path)
             except (OSError, ValueError) as error:
-                findings.append(f"{unit}: working set unreadable: {error}")
+                stopped = _stopped_after_listing(service, path, error, unit_state)
+                if stopped is None:
+                    findings.append(f"{unit}: working set unreadable: {error}")
+                else:
+                    service, path, group = stopped, None, None
             else:
                 state = "observed"
-        elif service.active in _INACTIVE or service.substate == "exited":
+        if path is None and (service.active in _INACTIVE or service.substate == "exited"):
             state = "between-runs" if service.kind == "oneshot" else "inactive"
             if category == "application":
                 findings.append(f"{unit}: application has no cgroup and is not verified paused")
-        else:
+        elif path is None:
             findings.append(f"{unit}: {service.active} service has no readable ControlGroup")
         consuming = service.active not in _INACTIVE and service.substate != "exited"
         live = path is not None or consuming
@@ -869,7 +1027,7 @@ def capture(
     expected.update(unit for unit in pauses if unit.endswith(".service"))
     ports: set[int] = listener_ports() if any(pause.port is not None for pause in pauses.values()) else set()
     if profile is None:
-        return reconcile(spec, live_services(expected), pauses, root, ports)
+        return reconcile(spec, live_services(expected), pauses, root, ports, unit_state=_unit_state)
     services, probes = _live_services(expected, profile)
     return reconcile(spec, services, pauses, root, ports, profile=profile,
-                     slices=_live_slices(profile), template_probes=probes)
+                     slices=_live_slices(profile), template_probes=probes, unit_state=_unit_state)

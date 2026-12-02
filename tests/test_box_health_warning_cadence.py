@@ -49,7 +49,11 @@ def _publish_calls() -> dict[str, int]:
     """severity -> dedup window in minutes, from the tier publish lines."""
     out: dict[str, int] = {}
     for m in re.finditer(
-        r"^publish_problems\s+(\w+)\s+(\d+)\s", BOX_HEALTH.read_text(), re.M
+        # publish_per_condition is the critical tier's call site since
+        # alpha-engine-config-I14071; it publishes through publish_problems.
+        r"^publish_(?:problems|per_condition)\s+(\w+)\s+(\d+)\s",
+        BOX_HEALTH.read_text(),
+        re.M,
     ):
         out[m.group(1)] = int(m.group(2))
     return out
@@ -133,19 +137,24 @@ class TestSuppressionIsRepetitionOnly:
         src = BOX_HEALTH.read_text()
         i = src.index("publish_problems() {")
         body = src[i : src.index("\n}\n", i)]
-        assert 'dkey="boxhealth-${severity}-$(printf' in body, (
+        assert 'dkey=$(problem_set_dedup_key "$severity" "${_problems[*]}")' in body, (
             "the dedup key must be derived from the problem set; a static or "
             "severity-only key would make the daily window suppress new findings"
         )
-        assert '${_problems[*]}' in body
+        j = src.index("problem_set_dedup_key() {")
+        rule = src[j : src.index("\n}\n", j)]
+        assert 'printf \'%s\' "$2"' in rule, "the key must be derived from the problem text"
 
     def test_severity_is_in_the_key(self):
         """A warning and a critical that happen to share text must not dedup
         against each other — the quieter one would swallow the louder."""
         src = BOX_HEALTH.read_text()
+        j = src.index("problem_set_dedup_key() {")
+        rule = src[j : src.index("\n}\n", j)]
+        assert "printf 'boxhealth-%s-%s' \"$1\"" in rule
         i = src.index("publish_problems() {")
         body = src[i : src.index("\n}\n", i)]
-        assert "boxhealth-${severity}-" in body
+        assert 'problem_set_dedup_key "$severity"' in body
 
 
 class TestTheFindingThatPrompted:

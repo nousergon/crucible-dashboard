@@ -3551,6 +3551,64 @@ publish_verdict "$(printf '%s' "$criticals" | grep -c . || true)"
 journal_gauge timers_without_deadman \
     "$(printf '%s' "$notices" | grep -c 'timer has no dead-man threshold' || true)"
 
+# problem_set_dedup_key SEVERITY JOINED_LINES — the set-derived identity key.
+#
+# Split out of publish_problems, unchanged, so publish_per_condition below
+# derives each condition's key by the SAME rule. A single-condition page
+# therefore keeps the byte-identical key it has always had, and its prior
+# state row, dedup marker and later clear all still pair across a deploy.
+problem_set_dedup_key() {
+    printf 'boxhealth-%s-%s' "$1" "$(printf '%s' "$2" | tr ' /' '__' | cut -c1-64)"
+}
+
+# publish_per_condition SEVERITY DEDUP_MIN PREFIX LINES — one page per
+# CONDITION, not one page per SET (alpha-engine-config-I14071).
+#
+# THE DEFECT. The general critical tier published every confirmed line in ONE
+# page whose identity key was derived from the whole set. So the identity of a
+# standing condition depended on which OTHER conditions happened to be true:
+# when the console stopped answering HTTP while the root disk was already
+# >=90%, the disk page "ended" (a log-only clear for a condition still live)
+# and a NEW page "opened" for disk + HTTP; when the console recovered, that
+# page "ended" and disk "opened" yet again. Every change in an unrelated
+# condition re-announced the standing one to the channel.
+#
+# Measured from the alert log (ops/alerts/v1), 2026-11-24..30, box-health:
+# 44 channel records carried a multi-condition key (30 disk + console HTTP,
+# 14 disk + console memory stall). Example, 2026-11-28: the disk + memory-stall
+# page opened 10:23; at 12:23:30 the stall ended and in the same run the disk
+# line was paged to the channel AGAIN as `opened` while the combined page was
+# cleared. The disk condition never ended; its identity did.
+#
+# THE FIX. Each line gets its own key, derived by problem_set_dedup_key from
+# that line alone — the key a single-condition page already had. Lines whose
+# 64-character key prefix coincides share ONE page (as they always did), so
+# two findings can never collide into a self-suppressing dedup marker.
+#
+# NOT A LOOSENING. Every confirmed critical line is still published, at the
+# same severity and window, through the same publish_problems path; nothing is
+# filtered. What changes is only that a condition keeps its identity while
+# another comes and goes: it stays `still_open` instead of being cleared and
+# re-opened, and the clear that eventually fires names the condition that
+# actually ended.
+publish_per_condition() {
+    local severity="$1" dedup_min="$2" prefix="$3" lines="$4"
+    [ -n "$lines" ] || return 0
+    local line key keys="" grouped
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        key=$(problem_set_dedup_key "$severity" "$line")
+        keys="${keys}${key}"$'\t'"${line}"$'\n'
+    done <<< "$lines"
+    # First-seen order of the distinct keys, so the publish order follows the
+    # (sorted) confirmed set and is stable run to run.
+    while IFS= read -r key; do
+        [ -n "$key" ] || continue
+        grouped=$(printf '%s' "$keys" | awk -F'\t' -v k="$key" '$1 == k { print $2 }')
+        publish_problems "$severity" "$dedup_min" "$prefix" "$grouped" "$key"
+    done < <(printf '%s' "$keys" | cut -f1 | awk '!seen[$0]++')
+}
+
 # publish_problems SEVERITY DEDUP_MIN PREFIX LINES [DKEY_OVERRIDE] [DESTINATION]
 # One path for both tiers so they cannot drift apart in formatting, dedup
 # behaviour, or failure reporting.
@@ -3578,7 +3636,7 @@ publish_problems() {
         # alerts once per window rather than every 10 min. Namespaced by
         # severity so a notice cannot suppress an alert that happens to share
         # its text.
-        dkey="boxhealth-${severity}-$(printf '%s' "${_problems[*]}" | tr ' /' '__' | cut -c1-64)"
+        dkey=$(problem_set_dedup_key "$severity" "${_problems[*]}")
     fi
     if [ "$destination" = "console" ]; then
         DEFERRED_PAGE_SEV[${#DEFERRED_PAGE_SEV[@]}]="$severity"
@@ -3741,7 +3799,11 @@ criticals="$other_criticals"
 # `critical` so the rendered `[CRITICAL]` tag matches what the tier now means,
 # and so a future narrowing of SEVERITY_PUSH to `critical` alone does not
 # silently disarm this line.
-publish_problems critical 60   "health alert" "$criticals"
+#
+# PER CONDITION, not per set (alpha-engine-config-I14071): see
+# publish_per_condition. The warning tier below is unchanged and keeps its
+# set-derived key; it routes to the console, not the channel.
+publish_per_condition critical 60 "health alert" "$criticals"
 # Silent in-channel, and deliberately so. Still SNS, still on the Overseer intake
 # bus as alert class `box-health` (intake: bus, response: drain-queue).
 #
