@@ -4,7 +4,6 @@ deploy.yml only shows the SSM command's stdout; the checkers write to the box's
 deploy log. fail() must echo this run's refusal lines, and nothing else from
 that log.
 """
-import re
 import subprocess
 from pathlib import Path
 
@@ -42,7 +41,16 @@ def test_this_runs_refusals_are_printed(tmp_path: Path) -> None:
     assert "pip noise" not in stdout
 
 
-def test_no_refusal_lines_means_no_extra_block(tmp_path: Path) -> None:
-    stdout = _run(tmp_path, before="", during="some other failure\n")
-    assert "refusal reasons" not in stdout
-    assert re.search(r"FAIL install-resource-limits.sh", stdout)
+def test_an_unprefixed_refusal_still_shows_the_failing_steps_tail(tmp_path: Path) -> None:
+    # 2026-12-02: the checker refused before printing a prefixed finding, so
+    # only "REFUSING to install" reached the log. The step's own last lines must.
+    stdout = _run(
+        tmp_path,
+        before="",
+        during="2026-12-02 01:30:50 install-resource-limits.sh: re-installing\n"
+        "batch profile digest mismatch: /etc/x.json\n"
+        "GH_TOKEN=abc123 leaked by some tool\n",
+    )
+    assert "batch profile digest mismatch" in stdout
+    assert "abc123" not in stdout
+    assert "re-installing" not in stdout

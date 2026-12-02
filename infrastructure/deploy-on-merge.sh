@@ -69,9 +69,18 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" | tee -a "$LOG"; }
 # pip or git output.
 LOG_START=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
 refusal_lines() {
+    # The refusal prefixes first; then the failing step's last lines, because
+    # a checker can refuse before it reaches a prefixed finding (2026-12-02:
+    # only "REFUSING to install" showed). Lines that look like credentials are
+    # dropped: this output lands in a public Actions log.
     tail -c +"$((LOG_START + 1))" "$LOG" 2>/dev/null \
         | grep -E '^(memory (admission|maintenance) refused: |REFUSING )' \
         | tail -n 40
+    echo "── last lines of the failing step ──"
+    tail -c +"$((LOG_START + 1))" "$LOG" 2>/dev/null \
+        | grep -v '^[0-9-]* [0-9:]* ' \
+        | grep -viE 'token|secret|passw|authorization|bearer|ghp_|ghs_|AKIA|ASIA|https?://[^ ]*@' \
+        | tail -n 20
 }
 fail() {
     log "FAIL $*"
