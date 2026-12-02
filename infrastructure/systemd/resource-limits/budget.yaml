@@ -1425,14 +1425,20 @@ infrastructure_services:
     reason: existing host health verification
   - unit: systemd-homed.service
     reason: systemd home directory management
+  - unit: systemd-hostnamed.service
+    reason: on-demand systemd hostname service, started over D-Bus by hostnamectl and logins, exits when idle
   - unit: systemd-journald.service
     reason: system journal
+  - unit: systemd-localed.service
+    reason: on-demand systemd locale service, started over D-Bus, exits when idle
   - unit: systemd-logind.service
     reason: system login manager
   - unit: systemd-networkd.service
     reason: operating-system network management
   - unit: systemd-resolved.service
     reason: system DNS resolver
+  - unit: systemd-timedated.service
+    reason: on-demand systemd time and timezone service, started over D-Bus, exits when idle
   - unit: systemd-udevd.service
     reason: device management
   - unit: systemd-unit-drift-check.service
