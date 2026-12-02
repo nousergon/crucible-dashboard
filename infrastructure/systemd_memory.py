@@ -605,7 +605,12 @@ def _slice_path(
         (live.memory_max, group.memory_max_mib * MIB),
         (live.memory_swap_max, group.memory_swap_max_mib * MIB),
     )
-    for (prop, _), (loaded, wanted) in zip(_SLICE_LIMITS, limits, strict=True):
+    # No zip(strict=True): install-resource-limits.sh runs this under the box's
+    # system python3, which is older than 3.10, and the TypeError there refused
+    # every dashboard deploy (alpha-engine-config-I14284).
+    if len(limits) != len(_SLICE_LIMITS):
+        raise ValueError("slice limit table and readings differ in length")
+    for (prop, _), (loaded, wanted) in zip(_SLICE_LIMITS, limits):
         if loaded != str(wanted):
             errors.append(f"{group.unit}: loaded {prop} {loaded!r} differs from {wanted} bytes")
     try:
@@ -620,7 +625,7 @@ def _slice_path(
         return None
     if not live.group:
         errors.append(f"{group.unit}: ControlGroup is unassigned but {expected} exists")
-    for (_, filename), (_, wanted) in zip(_SLICE_LIMITS, limits, strict=True):
+    for (_, filename), (_, wanted) in zip(_SLICE_LIMITS, limits):
         try:
             actual = _counter(path / filename)
         except (OSError, ValueError) as error:
