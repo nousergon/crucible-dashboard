@@ -1213,6 +1213,27 @@ timer_failure_dedup_key() {
         "$(printf '%s-%s-%s-%s' "$unit" "${result:-unknown}" "${driver:-unclassified}" "${ts_epoch:-$ts_raw}" | tr ' /:' '___')"
 }
 
+# timer_failure_send_key UNIT RESULT DRIVER — what krepis dedups a timer-failure
+# page on, as distinct from its identity key (alpha-engine-config-I14071).
+#
+# The identity key above is per episode, and an episode ends the moment the unit
+# next succeeds. A timer that fails, succeeds and fails again inside a day (the
+# 5-minute emit-service-memory.timer, gha-offload-console-feeds.timer) therefore
+# opens a new episode per flap, each with a new key and a new Telegram message
+# for one unchanged state. Measured 2026-12-01/02 from the alert log: 22 opened
+# sends on 12-02 alone, 17 of them timer findings. The send key has no run or
+# episode in it, so the same (unit, Result, driver) is sent at most once per
+# TIMER_FAILURE_SEND_WINDOW_MIN. Nothing is hidden: the suppressed page is still
+# recorded in the alert log, the lifecycle and the clear still use the identity
+# key, and a different unit, Result or DRIVER is a different send key and sends
+# at once (the I10237 distinction).
+TIMER_FAILURE_SEND_WINDOW_MIN=1440
+timer_failure_send_key() {
+    local unit="$1" result="$2" driver="$3"
+    printf 'boxhealth-critical-timerfail-send-%s' \
+        "$(printf '%s-%s-%s' "$unit" "${result:-unknown}" "${driver:-unclassified}" | tr ' /:' '___')"
+}
+
 # timer_failure_pinned_driver UNIT RESULT TS_RAW PRIOR_ROWS
 #
 # The driver already PUBLISHED for THIS SAME failing run, if PRIOR_ROWS (the
@@ -2052,6 +2073,10 @@ publish_channel_clear() {
 # that publishes by a different route is not proof the route still works.
 publish_page() {
     local severity="$1" dedup_min="$2" dkey="$3" msg="$4" count="$5"
+    # $6, when given, is the key krepis DEDUPS on; it never changes the identity
+    # key the lifecycle (opened / still_open / clear) is recorded under. See
+    # timer_failure_send_key (alpha-engine-config-I14071).
+    local dedup_dkey="${6:-$3}"
     # krepis.alerts is the canonical CLI (config#1649): nousergon_lib.alerts is a
     # re-export shim since lib v0.66.0 — guard-less under `python -m` on 0.81.0
     # (silent exit-0 no-op, the config#1646 class). Invoke the real module.
@@ -2082,7 +2107,7 @@ publish_page() {
         --message "$msg" \
         --severity "$severity" \
         --source box-health \
-        --dedup-key "$dkey" \
+        --dedup-key "$dedup_dkey" \
         --dedup-window-min "$dedup_min" \
         ${_lifecycle[@]+"${_lifecycle[@]}"} </dev/null; then
         echo "box_health: $severity publish failed" >&2
@@ -3620,7 +3645,7 @@ publish_per_condition() {
 # finalize_alert_lifecycle, which either renders it on the console or, if that
 # fails, publishes it here after all through publish_page.
 publish_problems() {
-    local severity="$1" dedup_min="$2" prefix="$3" lines="$4" dkey_override="${5:-}" destination="${6:-channel}"
+    local severity="$1" dedup_min="$2" prefix="$3" lines="$4" dkey_override="${5:-}" destination="${6:-channel}" send_key="${7:-}"
     [ -z "$lines" ] && return 0
     local msg dkey p
     mapfile -t _problems <<< "$lines"
@@ -3645,7 +3670,7 @@ publish_problems() {
         DEFERRED_PAGE_MSG[${#DEFERRED_PAGE_MSG[@]}]="$msg"
         DEFERRED_PAGE_COUNT[${#DEFERRED_PAGE_COUNT[@]}]="${#_problems[@]}"
     else
-        publish_page "$severity" "$dedup_min" "$dkey" "$msg" "${#_problems[@]}" || true
+        publish_page "$severity" "$dedup_min" "$dkey" "$msg" "${#_problems[@]}" "$send_key" || true
     fi
     # Recorded whatever the publish outcome was: this file remembers which
     # CONDITIONS are standing, not which messages were delivered. Recording
@@ -3788,7 +3813,8 @@ while IFS= read -r _tf_line; do
     fi
     [ -n "$_tf_key" ] || _tf_key=$(timer_failure_episode_key \
         "$_tf_unit" "$_tf_result" "$_tf_driver" "$_tf_ts" "$(alerted_state_prior | cut -f1)")
-    publish_problems critical 43200 "health alert" "$_tf_line" "$_tf_key"
+    publish_problems critical "$TIMER_FAILURE_SEND_WINDOW_MIN" "health alert" "$_tf_line" "$_tf_key" channel \
+        "$(timer_failure_send_key "$_tf_unit" "$(timer_failure_line_result "$_tf_line")" "$_tf_driver")"
 done <<< "$timer_criticals"
 
 criticals="$other_criticals"
