@@ -201,6 +201,9 @@ LIFECYCLE_FUNCTIONS = (
     "timer_failure_line_result",
     "timer_failure_line_started",
     "timer_failure_dedup_key",
+    # What krepis dedups a timer page on, separate from its identity key
+    # (alpha-engine-config-I14071) — the publish loop calls it.
+    "timer_failure_send_key",
     # Pins a failing run's driver to its first classification instead of
     # re-deriving it from possibly-decayed evidence on every poll
     # (alpha-engine-config-I10723) — must be sourced before the harness
@@ -230,6 +233,7 @@ LIFECYCLE_FUNCTIONS = (
 )
 
 LIFECYCLE_GLOBALS = (
+    "TIMER_FAILURE_SEND_WINDOW_MIN",
     "ALERTED_NOW",
     "UNPUBLISHED_CLEARS",
     "CONSOLE_ROUTED_LINES",
@@ -307,12 +311,21 @@ class LifecycleRun:
         """dedup-key -> severity, for every page sent to the channel."""
         out = {}
         for c in self._sub("publish"):
-            out[c[c.index("--dedup-key") + 1]] = c[c.index("--severity") + 1]
+            # Pages are named by IDENTITY: the dedup key can differ from it
+            # (timer pages dedup on a flap-proof send key, I14071).
+            k = c[c.index("--identity-key") + 1] if "--identity-key" in c else c[c.index("--dedup-key") + 1]
+            out[k] = c[c.index("--severity") + 1]
         return out
+
+    @property
+    def publish_calls(self) -> list[list[str]]:
+        """argv of every krepis publish call, for dedup-key/window assertions."""
+        return self._sub("publish")
 
     def page_state(self, dedup_key):
         for c in self._sub("publish"):
-            if c[c.index("--dedup-key") + 1] == dedup_key and "--state" in c:
+            k = c[c.index("--identity-key") + 1] if "--identity-key" in c else c[c.index("--dedup-key") + 1]
+            if k == dedup_key and "--state" in c:
                 return c[c.index("--state") + 1]
         return None
 
