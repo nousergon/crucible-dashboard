@@ -1376,6 +1376,20 @@ observe_only:
       over 15 days — the smallest footprint on the box. A cap here would be
       ceremony: there is no plausible growth path it would catch that the
       box-level MemAvailable alarm would not.
+  - unit: box-ci-runner.service
+    reason: >-
+      Not capped here by decision, 2026-12-02: capped as a whole by its own
+      slice. The box's ephemeral GitHub Actions runner (GHA consolidation
+      option R, Brian 2026-12-02 17:05Z; alpha-engine-config-I15203) runs one
+      aec/ops test-suite job per start under box-ci.slice, codified in
+      nous-ergon-ops alpha-engine-dashboard/live/infrastructure/systemd/:
+      MemoryHigh=2560M, MemoryMax=3G, MemorySwapMax=512M, CPUQuota=100% (one
+      of two vCPU), CPUWeight=20. The slice, not the unit, is the right cap:
+      every process a job forks lives under it, and the job's peak is the
+      suite's, not the runner's. A per-unit cap rendered here would sit
+      beside the slice's and add a second number to keep in step. Observed
+      so its peaks are recorded and the disposition can be revisited against
+      evidence.
 
 # Exact platform services observed separately from the application budget.
 # A new name in the live inventory needs its own classification and rationale.
