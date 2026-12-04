@@ -17,20 +17,21 @@
     "build:blog": "cd ../blog && hugo --destination ../marketing-apex/public/blog --minify"
   },
   "dependencies": {
-    "@astrojs/sitemap": "^3.7.6",
+    "@astrojs/sitemap": "^3.7.7",
     "@tailwindcss/vite": "^4.3.5",
-    "astro": "^7.4.13",
+    "astro": "^7.4.14",
     "tailwindcss": "^4.3.5"
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.12",
     "@biomejs/biome": "^2.6.9",
-    "hugo-extended": "^0.170.1",
+    "hugo-extended": "^0.171.0",
     "typescript": "^6.0.3"
   },
   "overrides": {
     "vite": "^8.3.5",
     "esbuild": "^0.28.1",
-    "adm-zip": "^0.6.1"
+    "adm-zip": "^0.6.1",
+    "tar": "^8.0.2"
   }
 }
