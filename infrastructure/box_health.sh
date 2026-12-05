@@ -1895,6 +1895,18 @@ DEFERRED_PAGE_WIN=()
 DEFERRED_PAGE_DKEY=()
 DEFERRED_PAGE_MSG=()
 DEFERRED_PAGE_COUNT=()
+# Pages routed OFF the operator chat but still published to the alert bus
+# (alpha-engine-config-I14071, Brian 2026-12-03: a finding whose "You:" line is
+# "nothing" does not belong in his Telegram). Published by
+# finalize_alert_lifecycle with `--destination console_only` once the console
+# envelope that carries them is written; sent to the channel exactly as before
+# if it is not (the I7857 invariant, same as DEFERRED_PAGE_* above).
+CONSOLE_PAGE_SEV=()
+CONSOLE_PAGE_WIN=()
+CONSOLE_PAGE_DKEY=()
+CONSOLE_PAGE_MSG=()
+CONSOLE_PAGE_COUNT=()
+CONSOLE_PAGE_SENDKEY=()
 
 # krepis_supports_clear — does the INSTALLED krepis carry the open/clear pair?
 #
@@ -2205,6 +2217,15 @@ publish_page() {
     # key the lifecycle (opened / still_open / clear) is recorded under. See
     # timer_failure_send_key (alpha-engine-config-I14071).
     local dedup_dkey="${6:-$3}"
+    # $7, when "console_only", sends the page to the alert bus and log WITHOUT a
+    # Telegram message (krepis `--destination console_only`). Only
+    # finalize_alert_lifecycle passes it, and only after the console envelope
+    # naming the finding was written.
+    local route="${7:-}"
+    local _route=()
+    if [ "$route" = "console_only" ]; then
+        _route=(--destination console_only --console-artifact "$CONSOLE_ARTIFACT")
+    fi
     # krepis.alerts is the canonical CLI (config#1649): nousergon_lib.alerts is a
     # re-export shim since lib v0.66.0 — guard-less under `python -m` on 0.81.0
     # (silent exit-0 no-op, the config#1646 class). Invoke the real module.
@@ -2237,7 +2258,8 @@ publish_page() {
         --source box-health \
         --dedup-key "$dedup_dkey" \
         --dedup-window-min "$dedup_min" \
-        ${_lifecycle[@]+"${_lifecycle[@]}"} </dev/null; then
+        ${_lifecycle[@]+"${_lifecycle[@]}"} \
+        ${_route[@]+"${_route[@]}"} </dev/null; then
         echo "box_health: $severity publish failed" >&2
         if [ "$severity" = "critical" ]; then
             UNALERTED_CRITICALS=$((UNALERTED_CRITICALS + count))
@@ -2256,6 +2278,13 @@ publish_page() {
 # clothes; this is what makes it a routing decision.
 console_route_fallback() {
     local i=0
+    while [ "$i" -lt "${#CONSOLE_PAGE_DKEY[@]}" ]; do
+        publish_page "${CONSOLE_PAGE_SEV[$i]}" "${CONSOLE_PAGE_WIN[$i]}" \
+            "${CONSOLE_PAGE_DKEY[$i]}" "${CONSOLE_PAGE_MSG[$i]}" \
+            "${CONSOLE_PAGE_COUNT[$i]}" "${CONSOLE_PAGE_SENDKEY[$i]}"
+        i=$((i + 1))
+    done
+    i=0
     while [ "$i" -lt "${#DEFERRED_PAGE_DKEY[@]}" ]; do
         publish_page "${DEFERRED_PAGE_SEV[$i]}" "${DEFERRED_PAGE_WIN[$i]}" \
             "${DEFERRED_PAGE_DKEY[$i]}" "${DEFERRED_PAGE_MSG[$i]}" \
@@ -2298,6 +2327,40 @@ publish_unpublished_clears() {
 # alerted_state_write runs AFTER the envelope, not before: publish_page derives
 # `--state` from alerted_state_prior, and a fallback publish against an
 # already-rewritten state file would call every opening page a repeat.
+# krepis_supports_console_only — does the INSTALLED krepis take
+# `destination`/`console_artifact`? Same signature probe as
+# krepis_supports_publish_lifecycle, for the same reason: a pin lagging this
+# call site must degrade to the channel, never to a page nobody received.
+krepis_supports_console_only() {
+    "$ALERT_PY" -c 'import inspect, krepis.alerts as a; raise SystemExit(0 if {"destination", "console_artifact"} <= set(inspect.signature(a.publish).parameters) else 1)' \
+        </dev/null >/dev/null 2>&1
+}
+
+# The durable surface a console_only page names (krepis requires one): the
+# fleet-check envelope emit_box_health_hygiene.py writes, check id
+# box_health_hygiene, which carries every console-routed line this run.
+CONSOLE_ARTIFACT="fleet_check_result:box_health_hygiene"
+
+# publish_console_pages — the console envelope was written; publish each
+# console-routed page to the alert bus and alert log (the evening sweep's
+# `[Alert fix]` plan lines read that log, alpha-engine-config-I14944) with no
+# Telegram message. A krepis without the destination parameter gets the
+# channel instead, and says so.
+publish_console_pages() {
+    [ "${#CONSOLE_PAGE_DKEY[@]}" -gt 0 ] || return 0
+    local route="console_only" i=0
+    if ! krepis_supports_console_only; then
+        echo "box_health: installed krepis has no console_only destination — sending ${#CONSOLE_PAGE_DKEY[@]} page(s) to the channel" >&2
+        route=""
+    fi
+    while [ "$i" -lt "${#CONSOLE_PAGE_DKEY[@]}" ]; do
+        publish_page "${CONSOLE_PAGE_SEV[$i]}" "${CONSOLE_PAGE_WIN[$i]}" \
+            "${CONSOLE_PAGE_DKEY[$i]}" "${CONSOLE_PAGE_MSG[$i]}" \
+            "${CONSOLE_PAGE_COUNT[$i]}" "${CONSOLE_PAGE_SENDKEY[$i]}" "$route" || true
+        i=$((i + 1))
+    done
+}
+
 finalize_alert_lifecycle() {
     local hygiene_lines="${1:-}"
     local prior console_lines
@@ -2309,6 +2372,8 @@ finalize_alert_lifecycle() {
     if ! emit_hygiene_envelope "$console_lines"; then
         echo "box_health: console route unavailable — falling back to the channel for ${#DEFERRED_PAGE_DKEY[@]} page(s) and ${#CONSOLE_CLEAR_KEYS[@]} clear(s)" >&2
         console_route_fallback
+    else
+        publish_console_pages
     fi
 
     alerted_state_write "$ALERTED_NOW"
@@ -3884,6 +3949,17 @@ publish_problems() {
         DEFERRED_PAGE_DKEY[${#DEFERRED_PAGE_DKEY[@]}]="$dkey"
         DEFERRED_PAGE_MSG[${#DEFERRED_PAGE_MSG[@]}]="$msg"
         DEFERRED_PAGE_COUNT[${#DEFERRED_PAGE_COUNT[@]}]="${#_problems[@]}"
+    elif [ "$destination" = "console_page" ]; then
+        CONSOLE_PAGE_SEV[${#CONSOLE_PAGE_SEV[@]}]="$severity"
+        CONSOLE_PAGE_WIN[${#CONSOLE_PAGE_WIN[@]}]="$dedup_min"
+        CONSOLE_PAGE_DKEY[${#CONSOLE_PAGE_DKEY[@]}]="$dkey"
+        CONSOLE_PAGE_MSG[${#CONSOLE_PAGE_MSG[@]}]="$msg"
+        CONSOLE_PAGE_COUNT[${#CONSOLE_PAGE_COUNT[@]}]="${#_problems[@]}"
+        CONSOLE_PAGE_SENDKEY[${#CONSOLE_PAGE_SENDKEY[@]}]="$send_key"
+        for p in "${_problems[@]}"; do
+            [ -n "$p" ] || continue
+            CONSOLE_ROUTED_LINES="${CONSOLE_ROUTED_LINES}${p}"$'\n'
+        done
     else
         publish_page "$severity" "$dedup_min" "$dkey" "$msg" "${#_problems[@]}" "$send_key" || true
     fi
@@ -4028,7 +4104,12 @@ while IFS= read -r _tf_line; do
     fi
     [ -n "$_tf_key" ] || _tf_key=$(timer_failure_episode_key \
         "$_tf_unit" "$_tf_result" "$_tf_driver" "$_tf_ts" "$(alerted_state_prior | cut -f1)")
-    publish_problems critical "$TIMER_FAILURE_SEND_WINDOW_MIN" "health alert" "$_tf_line" "$_tf_key" channel \
+    # console_page, not channel (alpha-engine-config-I14071, Brian 2026-12-03):
+    # a failing timer or unit is fixed by the evening sweep, so its "You:" line
+    # is "nothing" and it does not belong in the operator chat. It is still on
+    # the console row, the alert bus and the alert log the sweep plans from, and
+    # it goes to the channel if the console envelope cannot be written.
+    publish_problems critical "$TIMER_FAILURE_SEND_WINDOW_MIN" "health alert" "$_tf_line" "$_tf_key" console_page \
         "$(timer_failure_send_key "$_tf_unit" "$(timer_failure_line_result "$_tf_line")" "$_tf_driver")"
 done <<< "$timer_criticals"
 
