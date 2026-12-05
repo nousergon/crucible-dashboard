@@ -86,6 +86,8 @@ check() {
 # One box_health run's critical tier, from publish to persisted state.
 run_tick() {
     : > "$PAGES"; : > "$CALLS"
+    DEFERRED_PAGE_SEV=(); DEFERRED_PAGE_WIN=(); DEFERRED_PAGE_DKEY=()
+    DEFERRED_PAGE_MSG=(); DEFERRED_PAGE_COUNT=()
     ALERTED_NOW=""
     publish_per_condition critical 60 "health alert" "$1"
     ALERTED_NOW="${ALERTED_NOW%$'\n'}"
@@ -114,15 +116,16 @@ check "no clear on an empty prior" "$(clears)" "0"
 
 echo "2+3. HTTP ends, disk stands: disk is still_open, only HTTP clears"
 run_tick "$DISK"
-check "one page" "$(wc -l < "$PAGES" | tr -d ' ')" "1"
-check "disk is still_open under the SAME key" "$(cat "$PAGES")" "critical|$K_DISK|still_open|1"
+check "no Telegram page for the standing condition" "$(wc -l < "$PAGES" | tr -d ' ')" "0"
+check "disk repeat is routed to the console under the SAME key" "${DEFERRED_PAGE_DKEY[*]}" "$K_DISK"
+check "and keeps its severity and window" "${DEFERRED_PAGE_SEV[*]}/${DEFERRED_PAGE_WIN[*]}" "critical/60"
 check "exactly one clear" "$(clears)" "1"
 check "the clear names the HTTP key, not disk" "$(cleared_key)" "$K_HTTP"
 
 echo "4. a new condition beside a standing one"
 run_tick "$DISK
 $STALL"
-check "disk still_open" "$(grep -c "^critical|$K_DISK|still_open|1$" "$PAGES")" "1"
+check "disk still_open goes to the console, not Telegram" "$(grep -c "$K_DISK" "$PAGES")/${DEFERRED_PAGE_DKEY[*]}" "0/$K_DISK"
 check "stall opened on its own" "$(grep -c "|opened|1$" "$PAGES")" "1"
 check "no clear for the standing disk condition" "$(clears)" "0"
 
@@ -148,6 +151,15 @@ run_tick ""
 check "an empty tier publishes nothing" "$(wc -l < "$PAGES" | tr -d ' ')" "0"
 check "and clears all three, log-only" "$(clears)" "3"
 check "no clear went to Telegram" "$(grep '^-m krepis.alerts clear ' "$CALLS" | grep -vc -- '--no-telegram' || true)" "0"
+
+echo "7. a repeat of a standing condition is never a Telegram send; a new one still is"
+rm -f "$ALERTED_STATE"
+run_tick "$DISK"
+check "first sight opens on Telegram" "$(cat "$PAGES")" "critical|$K_DISK|opened|1"
+run_tick "$DISK"
+check "second tick sends nothing to Telegram" "$(wc -l < "$PAGES" | tr -d ' ')" "0"
+check "but is carried to the console route" "${#DEFERRED_PAGE_DKEY[@]}" "1"
+check "and stays recorded as standing" "$(alerted_state_prior | grep -c .)" "1"
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"
