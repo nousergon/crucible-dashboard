@@ -36,6 +36,13 @@ _STOPPED_SUBSTATES = {"exited", "dead", "failed"}
 # ActiveState values systemd reports while a unit's cgroup is being torn down or
 # has just been. The cgroup is already gone, so the unit holds no memory.
 _STOPPING_ACTIVE = {"deactivating"}
+# SubState values in which a listed unit runs no process. `auto-restart` is a
+# Restart= unit waiting out RestartSec (ActiveState=activating): systemd has
+# removed its cgroup, so it holds no memory. Measured 2026-12-04 on
+# i-09b539c844515d549: box-ci-runner.service (Restart=always, RestartSec=60)
+# sat there in 199 of 288 samples, and each read as "activating service has no
+# readable ControlGroup", so emit-service-memory exited 2 (incomplete sample).
+_NO_PROCESS_SUBSTATES = {"exited", "auto-restart"}
 _LOCAL_UNITS = ("/etc/systemd/system/", "/run/systemd/system/", "/usr/local/lib/systemd/system/")
 # Running work is measured load, not a reason to refuse (Brian, 2026-12-02,
 # alpha-engine-config-I15079 option A). The box is never quiet: the deploy runs
@@ -971,13 +978,13 @@ def reconcile(
                     service, path, group = stopped, None, None
             else:
                 state = "observed"
-        if path is None and (service.active in _INACTIVE or service.substate == "exited"):
+        if path is None and (service.active in _INACTIVE or service.substate in _NO_PROCESS_SUBSTATES):
             state = "between-runs" if service.kind == "oneshot" else "inactive"
             if category == "application":
                 findings.append(f"{unit}: application has no cgroup and is not verified paused")
         elif path is None:
             findings.append(f"{unit}: {service.active} service has no readable ControlGroup")
-        consuming = service.active not in _INACTIVE and service.substate != "exited"
+        consuming = service.active not in _INACTIVE and service.substate not in _NO_PROCESS_SUBSTATES
         live = path is not None or consuming
         installed_application = (
             service.fragment.startswith(_LOCAL_UNITS) or bool(service.triggered_by & declared_timers)
