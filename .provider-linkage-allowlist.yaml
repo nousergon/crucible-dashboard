@@ -78,7 +78,7 @@ entries:
   - path: requirements.txt
     pattern: "openai:dist"
     reason: >-
-      `openai==3.14.1`, annotated "# via krepis" by pip-compile -- the
+      `openai==3.51.0`, annotated "# via krepis" by pip-compile -- the
       TRANSITIVE resolve of krepis's own `[openai]` extra onto its OWN line
       in the compiled output, not a pin this repo added. It needs an entry
       where `requirements.in` no longer does, and the difference is the point:
@@ -91,5 +91,5 @@ entries:
       no call site in this repo constructs `openai.OpenAI(...)`: views/
       36_Claude_Code_Usage.py and live/morning_brief.py both reach the model
       exclusively via krepis.router.resolve_group_spec / krepis.llm.LLMClient.
-    expires: "2026-12-07"
+    expires: "2027-03-04"
     tracking: alpha-engine-config-I10225
