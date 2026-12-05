@@ -3834,7 +3834,18 @@ publish_per_condition() {
     while IFS= read -r key; do
         [ -n "$key" ] || continue
         grouped=$(printf '%s' "$keys" | awk -F'\t' -v k="$key" '$1 == k { print $2 }')
-        publish_problems "$severity" "$dedup_min" "$prefix" "$grouped" "$key"
+        # ONE SEND PER OPEN ALERT (alpha-engine-config-I14071, Brian's
+        # 2026-11-06 ruling). The opening page went to the channel; a tick that
+        # finds the SAME identity still standing is a repeat, and the hourly
+        # dedup window used to re-send it to Telegram (58 `still_open` sends
+        # in 2026-11-28..12-05, disk critical and console HTTP). It now goes to
+        # the console envelope and the alert log only. Not a loosening: the
+        # condition is still published at the same severity and window, the
+        # alarm and the opening page are untouched, and a console render
+        # failure falls back to the channel (console_route_fallback).
+        local _dest=channel
+        [ "$(alerted_state_lifecycle "$key")" = "still_open" ] && _dest=console
+        publish_problems "$severity" "$dedup_min" "$prefix" "$grouped" "$key" "$_dest"
     done < <(printf '%s' "$keys" | cut -f1 | awk '!seen[$0]++')
 }
 
