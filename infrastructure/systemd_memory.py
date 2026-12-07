@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import time
 from collections.abc import Callable
@@ -221,9 +222,24 @@ class Snapshot:
                 for unit in row.members}
 
 
+# Where the host's administration tools live. `ss` (iproute) is in /usr/sbin on
+# Amazon Linux, and callers may run this checker with a minimal PATH: the Gen
+# qualification and activation preflights pass PATH=/usr/bin:/bin, so a bare
+# `ss` was "No such file or directory" and the whole capture was discarded
+# (alpha-engine-config-I14905, 2026-12-07). The caller's PATH still wins.
+_SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def _resolve(tool: str) -> str:
+    found = shutil.which(tool) or shutil.which(tool, path=_SYSTEM_PATH)
+    if found is None:
+        raise RuntimeError(f"{tool} is not installed (searched PATH and {_SYSTEM_PATH})")
+    return found
+
+
 def _command(*args: str) -> str:
     result = subprocess.run(
-        args, text=True, capture_output=True, timeout=15,
+        (_resolve(args[0]), *args[1:]), text=True, capture_output=True, timeout=15, check=False,
         env={**os.environ, "LC_ALL": "C"},
     )
     if result.returncode:
