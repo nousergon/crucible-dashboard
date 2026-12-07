@@ -67,3 +67,28 @@ def test_console_unavailable_falls_back_to_the_channel() -> None:
     assert "--destination" not in pubs[0], "fallback must be a normal channel page"
     assert "falling back to the channel" in run.proc.stderr
 
+
+
+def test_other_criticals_open_on_the_bus_not_telegram() -> None:
+    """Disk, memory pressure, service down (Brian 2026-12-07): same route."""
+    line = "disk critical: root >=90% used"
+    body = "\n".join([
+        f'publish_per_condition critical 60 "health alert" {shlex.quote(line)}',
+        'finalize_alert_lifecycle ""',
+    ])
+    run = run_lifecycle(body, _tmp())
+    assert run.proc.returncode == 0, run.proc.stderr
+    (call,) = run.publish_calls
+    assert call[call.index("--destination") + 1] == "console_only"
+    assert any(line in ln for ln in run.console_lines)
+
+
+def test_other_criticals_fall_back_to_the_channel() -> None:
+    line = "disk critical: root >=90% used"
+    body = "\n".join([
+        f'publish_per_condition critical 60 "health alert" {shlex.quote(line)}',
+        'finalize_alert_lifecycle ""',
+    ])
+    run = run_lifecycle(body, _tmp(), {"FAKE_CONSOLE_RC": "3"})
+    (call,) = run.publish_calls
+    assert "--destination" not in call

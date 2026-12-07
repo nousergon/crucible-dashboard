@@ -3934,7 +3934,12 @@ publish_per_condition() {
         # condition is still published at the same severity and window, the
         # alarm and the opening page are untouched, and a console render
         # failure falls back to the channel (console_route_fallback).
-        local _dest=channel
+        # OPENING page too (alpha-engine-config-I14071, Brian 2026-12-07: "we
+        # should not be receiving" these; every box-health finding's "You:" line
+        # is "nothing", the evening sweep fixes it). console_page = console row
+        # plus a bus/alert-log record with no Telegram message; the channel is
+        # still the fallback if the console envelope cannot be written.
+        local _dest=console_page
         [ "$(alerted_state_lifecycle "$key")" = "still_open" ] && _dest=console
         publish_problems "$severity" "$dedup_min" "$prefix" "$grouped" "$key" "$_dest"
     done < <(printf '%s' "$keys" | cut -f1 | awk '!seen[$0]++')

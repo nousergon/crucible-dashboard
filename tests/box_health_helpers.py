@@ -224,6 +224,8 @@ LIFECYCLE_FUNCTIONS = (
     # (split out for alpha-engine-config-I14071's per-condition publish).
     "problem_set_dedup_key",
     "publish_problems",
+    # The critical tier's per-condition call site (I14071).
+    "publish_per_condition",
     "publish_clears",
     "publish_channel_clear",
     "console_route_fallback",
