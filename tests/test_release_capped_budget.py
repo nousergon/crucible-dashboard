@@ -189,6 +189,8 @@ def test_committed_caps_are_the_ruled_gen_caps():
         "ne-native-proxy.service": 256 * MIB,
         "ne-native-egress-bridge.service": 32 * MIB,
         "nous-ergon-gen.service": 384 * MIB,
+        # Not Gen: Praxis's always-on worker, at the 2G MemoryMax its pinned unit file sets.
+        "praxis-run.service": 2048 * MIB,
     }
 
 

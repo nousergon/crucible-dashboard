@@ -1365,6 +1365,15 @@ release_capped:
   - unit: nous-ergon-gen.service
     memory_max: 384M
     reason: Gen standalone Slack teammate; MemoryMax set by the pinned Gen release unit file.
+  # Praxis's always-on worker (2026-12-07). Until then praxis-run.service was a one-shot
+  # in nebatch.slice; an always-on service may not be a batch member, so its cap moves
+  # here. 2G is the MemoryMax its unit already ran under, unchanged: the unit file is
+  # installed only by the pinned Praxis install (nous-ergon-ops install-praxis.sh), whose
+  # install id binds the unit bytes. It runs the worker supervisor and its parallel
+  # claim slots, with their Git and check children, inside that one cap.
+  - unit: praxis-run.service
+    memory_max: 2G
+    reason: Praxis always-on worker; MemoryMax set by the pinned Praxis install's unit file.
 
 # ── Observed, deliberately uncapped (alpha-engine-config-I5276) ───────────
 #
