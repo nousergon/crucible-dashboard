@@ -57,6 +57,7 @@ Policy: nous-ergon-ops/policies/shared-application-host-policy.md T0-4, T1-6.
 from __future__ import annotations
 
 import argparse
+from typing import cast
 import pathlib
 import sys
 
@@ -73,7 +74,7 @@ DEFAULT_OUT = "/etc/alpha-engine/box-services.conf"
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
-def parse_duration(unit: str, raw) -> int:
+def parse_duration(unit: str, raw: object) -> int:
     """`max_staleness` (e.g. "26h", "45m", "8d") -> seconds.
 
     box_health.sh stays pure bash (see the module docstring), so the arithmetic
@@ -178,6 +179,11 @@ def main() -> int:
             service_health_path.append((svc["unit"], str(health_path)))
 
     excluded = [e["unit"] for e in spec.get("manifest_exclude", [])]
+    # Units whose release, not this repo, starts them (budget.yaml::release_capped:
+    # Gen's native units, which only activate_gen.py starts and stops). Monitored
+    # for liveness, never excluded: see RELEASE_CAPPED below.
+    release_capped: list[str] = [str(row["unit"]) for row in cast(
+        "list[dict[str, object]]", spec.get("release_capped") or [])]
     # budget.yaml rows first, then any installed unit that declares its own and
     # has no row here. See the module docstring for why budget.yaml wins a
     # disagreement rather than the unit file.
@@ -232,6 +238,13 @@ def main() -> int:
         "# version of this check false-alarmed on exactly these units when first",
         "# deployed 2026-07-27.",
         f"MONITOR_EXCLUDE=({' '.join(excluded)})",
+        "",
+        "# Release-capped units (budget.yaml::release_capped). Their release gate",
+        "# starts and stops them (Gen: activate_gen.py), and their unit files carry",
+        "# no [Install], so `is-enabled` cannot say whether one should be running.",
+        "# box_health.sh alarms on a `failed` one always, and on a stopped one only",
+        "# when it is enabled; one its gate keeps stopped is not an outage.",
+        f"RELEASE_CAPPED=({' '.join(release_capped)})",
         "",
         "# Per-timer dead-man budget in SECONDS (config-I5209). Answers the",
         "# question the scheduler-state check cannot: did the job actually run,",
