@@ -74,7 +74,7 @@ DEFAULT_OUT = "/etc/alpha-engine/box-services.conf"
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
-def parse_duration(unit: str, raw) -> int:
+def parse_duration(unit: str, raw: object) -> int:
     """`max_staleness` (e.g. "26h", "45m", "8d") -> seconds.
 
     box_health.sh stays pure bash (see the module docstring), so the arithmetic
