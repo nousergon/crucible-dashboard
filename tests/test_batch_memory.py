@@ -750,6 +750,32 @@ def test_member_that_started_after_listing_is_covered_by_the_slice(environment, 
     assert budget.admission_findings(SPEC, snapshot, 500) == []
 
 
+
+def test_member_waiting_out_restart_sec_is_not_a_live_member(environment, tmp_path):
+    """Restart=on-failure one-shot between retries: activating/auto-restart, no process, no cgroup.
+
+    Measured 2026-12-07T16:50Z: llm-capability-probe.service (RestartSec=1h) in
+    this state refused the Gen drill as "live batch member has no ControlGroup".
+    """
+    _, services, _ = environment
+    services["job.service"] = memory.Service(
+        "job.service", frozenset({"job.service"}), "loaded", "activating", "oneshot", "", "static",
+        str(100 * MIB), 0, substate="auto-restart", slice_unit="jobs.slice",
+    )
+    snapshot = reconcile(environment, tmp_path)
+    assert snapshot.findings == []
+    assert budget.admission_findings(SPEC, snapshot, 500) == []
+
+
+def test_member_with_a_process_but_no_cgroup_still_refuses(environment, tmp_path):
+    _, services, _ = environment
+    services["job.service"] = memory.Service(
+        "job.service", frozenset({"job.service"}), "loaded", "activating", "oneshot", "", "static",
+        str(100 * MIB), 4242, substate="auto-restart", slice_unit="jobs.slice",
+    )
+    snapshot = reconcile(environment, tmp_path)
+    assert any("live batch member has no ControlGroup" in item for item in snapshot.findings)
+
 def test_member_starting_or_exiting_between_samples_is_not_a_refusal(environment, tmp_path, monkeypatch):
     root, _, _ = environment
     job = root / "jobs.slice/job.service"
