@@ -178,6 +178,10 @@ def main() -> int:
             service_health_path.append((svc["unit"], str(health_path)))
 
     excluded = [e["unit"] for e in spec.get("manifest_exclude", [])]
+    # Units whose release, not this repo, starts them (budget.yaml::release_capped:
+    # Gen's native units, which only activate_gen.py starts and stops). Monitored
+    # for liveness, never excluded: see RELEASE_CAPPED below.
+    release_capped = [e["unit"] for e in spec.get("release_capped") or []]
     # budget.yaml rows first, then any installed unit that declares its own and
     # has no row here. See the module docstring for why budget.yaml wins a
     # disagreement rather than the unit file.
@@ -232,6 +236,13 @@ def main() -> int:
         "# version of this check false-alarmed on exactly these units when first",
         "# deployed 2026-07-27.",
         f"MONITOR_EXCLUDE=({' '.join(excluded)})",
+        "",
+        "# Release-capped units (budget.yaml::release_capped). Their release gate",
+        "# starts and stops them (Gen: activate_gen.py), and their unit files carry",
+        "# no [Install], so `is-enabled` cannot say whether one should be running.",
+        "# box_health.sh alarms on a `failed` one always, and on a stopped one only",
+        "# when it is enabled; one its gate keeps stopped is not an outage.",
+        f"RELEASE_CAPPED=({' '.join(release_capped)})",
         "",
         "# Per-timer dead-man budget in SECONDS (config-I5209). Answers the",
         "# question the scheduler-state check cannot: did the job actually run,",

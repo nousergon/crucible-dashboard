@@ -180,6 +180,8 @@ MANIFEST="/etc/alpha-engine/box-services.conf"
 # it always has — never a silent regression to no coverage.
 declare -A SERVICE_PORT=()
 declare -A SERVICE_HEALTH_PATH=()
+# Empty unless the manifest names them (a manifest from an older generator).
+RELEASE_CAPPED=()
 if [ -r "$MANIFEST" ]; then
     # shellcheck source=/dev/null
     . "$MANIFEST"
@@ -1201,6 +1203,22 @@ unmonitored_enabled_services() {
         unmonitored="${unmonitored}${n} "
     done
     printf '%s' "$unmonitored"
+}
+
+# release_capped_problem UNIT ACTIVE_STATE UNIT_FILE_STATE
+#
+# The liveness verdict for one budget.yaml::release_capped unit, pure so it is
+# testable without systemd. Those units have no [Install] section and are
+# started only by their release gate (activate_gen.py `enable --now`), so
+# `inactive` with a static unit file is the gate's intended state, not an outage.
+release_capped_problem() {
+    local unit="$1" active="$2" file_state="$3"
+    case "$active" in
+        active|activating|reloading|deactivating) ;;
+        failed) echo "service down: $unit (failed; release-capped)" ;;
+        *) [ "$file_state" = enabled ] && echo "service down: $unit (enabled but $active; release-capped)" ;;
+    esac
+    return 0
 }
 
 # unit_is_covered UNIT MONITORED_SERVICES COVERED_TIMER_SERVICES
@@ -2884,6 +2902,14 @@ snapshot_problems() {
             echo "service down: $s"
         fi
     done
+    # Release-capped units (Gen's native units): their release gate starts and
+    # stops them, so a stopped one is an outage only when it is enabled. A
+    # `failed` one is always reported: no gate leaves a unit failed on purpose.
+    for s in "${RELEASE_CAPPED[@]}"; do
+        workload_is_paused "$s" && continue
+        release_capped_problem "$s" "$(systemctl show "$s" -p ActiveState --value 2>/dev/null)" \
+            "$(systemctl is-enabled "$s" 2>/dev/null)"
+    done
 
     # Unit identity resolvability.
     #
@@ -3279,7 +3305,7 @@ snapshot_problems() {
         while IFS= read -r fu; do
             fu="${fu%% *}"
             [ -n "$fu" ] || continue
-            [ "$(unit_is_covered "$fu" "${SERVICES[*]}" "$covered_timer_svcs")" = "no" ] || continue
+            [ "$(unit_is_covered "$fu" "${SERVICES[*]} ${RELEASE_CAPPED[*]}" "$covered_timer_svcs")" = "no" ] || continue
             fu_result=$(systemctl show "$fu" -p Result --value 2>/dev/null)
             # A skipped ExecCondition is not a failure (alpha-engine-config-I14071).
             [ "$fu_result" = "exec-condition" ] && continue
@@ -3483,7 +3509,7 @@ section_start timer_enablement_scan
 timer_enablement_scan
 section_end timer_enablement_scan
 section_start unmonitored_services_scan
-UNMONITORED_SERVICES=$(unmonitored_enabled_services /etc/systemd/system "${SERVICES[*]} ${MONITOR_EXCLUDE[*]:-}")
+UNMONITORED_SERVICES=$(unmonitored_enabled_services /etc/systemd/system "${SERVICES[*]} ${RELEASE_CAPPED[*]} ${MONITOR_EXCLUDE[*]:-}")
 section_end unmonitored_services_scan
 
 # ... and the count as a NUMBER, published HERE rather than beside the other
