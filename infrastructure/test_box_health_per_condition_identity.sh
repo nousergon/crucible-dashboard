@@ -35,7 +35,7 @@ TARGET_SCRIPT="$SCRIPT_DIR/box_health.sh"
 for _fn in problem_set_dedup_key publish_per_condition publish_problems \
            alerted_state_prior alerted_state_lifecycle alerted_state_write \
            clear_destination krepis_push_set_load publish_channel_clear \
-           krepis_clear_supported publish_clears; do
+           krepis_clear_supported publish_clears publish_console_pages; do
     fn=$(awk -v f="^${_fn}\\\\(\\\\) \\\\{" '$0 ~ f,/^\}/' "$TARGET_SCRIPT")
     if [ -z "$fn" ]; then
         echo "FAIL - ${_fn}() not found in box_health.sh"
@@ -59,6 +59,13 @@ DEFERRED_PAGE_MSG=(); DEFERRED_PAGE_COUNT=()
 KREPIS_PUSH_SET="critical error"
 KREPIS_CLEAR=""
 krepis_supports_clear() { return 0; }
+# Opening criticals are console-routed since 2026-12-07 (I14071): they reach
+# publish_page through publish_console_pages once the console envelope is
+# written. This harness stands in for that written-envelope branch.
+krepis_supports_console_only() { return 0; }
+CONSOLE_ARTIFACT="fleet_check_result:box_health_hygiene"
+CONSOLE_PAGE_SEV=(); CONSOLE_PAGE_WIN=(); CONSOLE_PAGE_DKEY=()
+CONSOLE_PAGE_MSG=(); CONSOLE_PAGE_COUNT=(); CONSOLE_PAGE_SENDKEY=()
 
 CALLS="$TMPDIR_T/calls"
 ALERT_PY="$TMPDIR_T/fake_alert_py"
@@ -89,7 +96,10 @@ run_tick() {
     DEFERRED_PAGE_SEV=(); DEFERRED_PAGE_WIN=(); DEFERRED_PAGE_DKEY=()
     DEFERRED_PAGE_MSG=(); DEFERRED_PAGE_COUNT=()
     ALERTED_NOW=""
+    CONSOLE_PAGE_SEV=(); CONSOLE_PAGE_WIN=(); CONSOLE_PAGE_DKEY=()
+    CONSOLE_PAGE_MSG=(); CONSOLE_PAGE_COUNT=(); CONSOLE_PAGE_SENDKEY=()
     publish_per_condition critical 60 "health alert" "$1"
+    publish_console_pages
     ALERTED_NOW="${ALERTED_NOW%$'\n'}"
     publish_clears "$(alerted_state_prior)" "$ALERTED_NOW"
     alerted_state_write "$ALERTED_NOW"

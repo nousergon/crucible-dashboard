@@ -149,6 +149,9 @@ def _publish_tick(prior_rows: str, findings: list[str]) -> str:
         f'printf %s {shlex.quote(prior_rows)} > "$ALERTED_STATE"',
         f'timer_criticals={shlex.quote(chr(10).join(findings))}',
         timer_publish_loop_source(),
+        # Timer pages are console-routed (I14071, 2026-12-03); this stands in
+        # for finalize_alert_lifecycle's console-written branch.
+        "publish_console_pages",
         "ALERTED_NOW=\"${ALERTED_NOW%$'\\n'}\"",
         'publish_clears "$(alerted_state_prior)" "$ALERTED_NOW"',
         'alerted_state_write "$ALERTED_NOW"',

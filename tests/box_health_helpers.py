@@ -224,9 +224,15 @@ LIFECYCLE_FUNCTIONS = (
     # (split out for alpha-engine-config-I14071's per-condition publish).
     "problem_set_dedup_key",
     "publish_problems",
+    # The critical tier's per-condition call site (I14071).
+    "publish_per_condition",
     "publish_clears",
     "publish_channel_clear",
     "console_route_fallback",
+    # Timer/unit failures go to the alert bus without a Telegram message once
+    # the console envelope is written (alpha-engine-config-I14071, 2026-12-03).
+    "krepis_supports_console_only",
+    "publish_console_pages",
     "journal_gauge",
     "publish_unpublished_clears",
     "finalize_alert_lifecycle",
@@ -244,6 +250,13 @@ LIFECYCLE_GLOBALS = (
     "DEFERRED_PAGE_DKEY",
     "DEFERRED_PAGE_MSG",
     "DEFERRED_PAGE_COUNT",
+    "CONSOLE_PAGE_SEV",
+    "CONSOLE_PAGE_WIN",
+    "CONSOLE_PAGE_DKEY",
+    "CONSOLE_PAGE_MSG",
+    "CONSOLE_PAGE_COUNT",
+    "CONSOLE_PAGE_SENDKEY",
+    "CONSOLE_ARTIFACT",
     "KREPIS_CLEAR",
     "KREPIS_PUSH_SET",
     "KREPIS_PUBLISH_LIFECYCLE",
