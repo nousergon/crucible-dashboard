@@ -54,6 +54,12 @@ _LOCAL_UNITS = ("/etc/systemd/system/", "/run/systemd/system/", "/usr/local/lib/
 _DEPLOY_SCOPE = re.compile(r"/system\.slice/dash-deploy-[0-9a-f]{7,40}\.scope")
 _LOGIN_SLICE = re.compile(r"/user\.slice/user-[0-9]+\.slice")
 _LOGIN_CHILD = re.compile(r"user@[0-9]+\.service|session-[A-Za-z0-9]+\.scope")
+# `release_capped:` declarations and the classes whose units must always be in
+# the inventory. A release-capped unit is listed even before its release is
+# installed: systemd then answers LoadState=not-found, which is a known absence.
+_MANDATORY_CLASSES = {"application", "batch", "release-capped"}
+_SIZE = re.compile(r"([1-9][0-9]*)([KMG]?)", re.ASCII)
+_SIZE_UNITS = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3}
 _SETTLE_ATTEMPTS = 5
 _SETTLE_DELAY_S = 0.1
 
@@ -92,10 +98,16 @@ class ClassifiedUnit(UnitName):
     reason: str
 
 
+class ReleaseCappedUnit(ClassifiedUnit):
+    """A unit whose MemoryMax a pinned release owns, not install-resource-limits.sh."""
+    memory_max: str
+
+
 class _ObservationOptions(TypedDict, total=False):
     timer_jobs: list[BudgetedUnit] | None
     headroom_warn_fraction: float | str
     observe_only: list[ClassifiedUnit]
+    release_capped: list[ReleaseCappedUnit]
     infrastructure_services: list[ClassifiedUnit]
     timers: list[UnitName]
 
@@ -663,11 +675,46 @@ def _unowned_cgroups(
     return inventory
 
 
+def release_cap_bytes(entry: ReleaseCappedUnit) -> int:
+    """Parse a declared release cap. Anything but a finite size is refused."""
+    match = _SIZE.fullmatch(str(entry.get("memory_max", "")).strip())
+    if match is None:
+        raise ValueError(f"release-capped: {entry.get('unit')!r} needs a finite memory_max")
+    return int(match.group(1)) * _SIZE_UNITS[match.group(2)]
+
+
+def release_capped_caps(spec: ObservationSpec) -> dict[str, int]:
+    return {entry["unit"]: release_cap_bytes(entry) for entry in spec.get("release_capped") or []}
+
+
+def _release_cap_problem(service: Service, declared: int, live: bool) -> str | None:
+    """Name why a release-capped unit's loaded MemoryMax cannot be admitted.
+
+    The release unit file is the only place the cap is set. A loaded unit must
+    report exactly the declared bytes; anything else, including a missing or
+    `infinity` value, is refused. A unit systemd does not know (not installed
+    yet) holds no memory and its declared cap is still reserved by the caller.
+    """
+    if service.load == "not-found" or (service.load == "masked" and not live):
+        return ("running without a loaded unit file, so its release MemoryMax is unknown"
+                if live else None)
+    if service.load != "loaded":
+        return f"LoadState {service.load or 'unknown'}, so its release MemoryMax is unknown"
+    raw = service.memory_max
+    if not raw.isdecimal():
+        return f"loaded MemoryMax is {raw or 'missing'}, not the declared release cap {declared} bytes"
+    if int(raw) != declared:
+        return f"loaded MemoryMax {raw} bytes differs from the declared release cap {declared} bytes"
+    return None
+
+
 def _declared_classes(spec: ObservationSpec) -> dict[str, tuple[str, str | None]]:
     classes: dict[str, tuple[str, str | None]] = {}
+    release_capped_caps(spec)  # a malformed cap refuses before anything is measured
     groups = (
         ("application", [(row["unit"], None) for row in spec["services"]]),
         ("batch", [(row["unit"], None) for row in spec.get("timer_jobs") or []]),
+        ("release-capped", [(row["unit"], row.get("reason")) for row in spec.get("release_capped") or []]),
         ("observe-only", [(row["unit"], row.get("reason")) for row in spec.get("observe_only") or []]),
         ("infrastructure", [(row["unit"], row.get("reason")) for row in spec.get("infrastructure_services") or []]),
     )
@@ -675,7 +722,7 @@ def _declared_classes(spec: ObservationSpec) -> dict[str, tuple[str, str | None]
         for unit, reason in entries:
             if not _valid_unit(unit) or unit in classes:
                 raise ValueError(f"{group}: invalid or duplicate service {unit!r}")
-            if group in {"observe-only", "infrastructure"} and not reason:
+            if group in {"observe-only", "infrastructure", "release-capped"} and not reason:
                 raise ValueError(f"{group}: {unit} needs an observation rationale")
             classes[unit] = group, reason
     if not any(category == "application" for category, _ in classes.values()):
@@ -936,7 +983,8 @@ def reconcile(
     measure_charge = profile is not None or bool(spec.get("timer_jobs"))
     first = inventory.sample(outer, applications, measure_charge)
     known_paths = set(owners) | inventory.children.keys()
-    mandatory = {unit for unit, (category, _) in classes.items() if category in {"application", "batch"}}
+    mandatory = {unit for unit, (category, _) in classes.items() if category in _MANDATORY_CLASSES}
+    release_caps = release_capped_caps(spec)
     mandatory.update(unit for unit in pauses if unit.endswith(".service"))
     for unit in sorted(mandatory | unique.keys()):
         service = services.get(unit)
@@ -1014,6 +1062,12 @@ def reconcile(
             admission_findings.append(f"{unit}: {reason}")
             if live:
                 findings.append(f"{unit}: {reason}")
+        if category == "release-capped" and declared:
+            problem = _release_cap_problem(service, release_caps[declared[0]], live)
+            if problem is not None:
+                admission_findings.append(f"{unit}: {problem}")
+                if live:
+                    findings.append(f"{unit}: {problem}")
         rows[unit] = Observation(category, state, group, working, live_max, reason, service.load)
 
     last = inventory.sample(outer, applications, measure_charge)
@@ -1054,7 +1108,7 @@ def capture(
     profile: BatchProfile | None = None,
 ) -> Snapshot:
     expected = {unit for unit, (category, _) in _declared_classes(spec).items()
-                if category in {"application", "batch"}}
+                if category in _MANDATORY_CLASSES}
     expected.update(unit for unit in pauses if unit.endswith(".service"))
     ports: set[int] = listener_ports() if any(pause.port is not None for pause in pauses.values()) else set()
     if profile is None:
