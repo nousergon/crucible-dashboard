@@ -180,6 +180,8 @@ MANIFEST="/etc/alpha-engine/box-services.conf"
 # it always has — never a silent regression to no coverage.
 declare -A SERVICE_PORT=()
 declare -A SERVICE_HEALTH_PATH=()
+# Empty unless the manifest names them (a manifest from an older generator).
+RELEASE_CAPPED=()
 if [ -r "$MANIFEST" ]; then
     # shellcheck source=/dev/null
     . "$MANIFEST"
@@ -368,6 +370,93 @@ emit_metrics() {
 # stderr, not stdout: some callers run inside command substitution.
 journal_gauge() {
     echo "box_health: gauge ${1}=${2:-0}" >&2
+}
+
+# ── per-section wall time (alpha-engine-config-I15519) ─────────────────────
+#
+# From 2026-12-04 16:03Z every run hit TimeoutStartSec=120 and was killed
+# before it published anything, so the journal said only "timeout" and never
+# WHERE the two minutes went. section_start NAME / section_end NAME record each
+# section's wall time as it ENDS, as a `section_ms_<name>` gauge plus one
+# cumulative `box_health: section timings (ms):` line, so a run that is killed
+# part-way still leaves the timings of every section it finished, and the last
+# line names the section it died in by omission. Sections inside
+# snapshot_problems run in its command-substitution subshell; their gauges
+# reach the journal all the same (stderr), once per confirmation sample.
+#
+# Milliseconds, integer: EPOCHREALTIME (bash 5) without a fork, `date` where
+# it is absent.
+SECTION_TIMINGS=""
+_SECTION_NOW=0
+_section_now_us() {
+    local t="${EPOCHREALTIME:-}"
+    if [ -n "$t" ]; then
+        _SECTION_NOW="${t//[.,]/}"
+    else
+        _SECTION_NOW=$(( $(date +%s%N) / 1000 ))
+    fi
+}
+section_start() {
+    _section_now_us
+    printf -v "_SECTION_T0_${1}" '%s' "$_SECTION_NOW"
+}
+section_end() {
+    local name="$1" var="_SECTION_T0_${1}" ms
+    [ -n "${!var:-}" ] || return 0
+    _section_now_us
+    ms=$(( (_SECTION_NOW - ${!var}) / 1000 ))
+    journal_gauge "section_ms_${name}" "$ms"
+    SECTION_TIMINGS="${SECTION_TIMINGS}${name}=${ms} "
+    echo "box_health: section timings (ms): ${SECTION_TIMINGS% }" >&2
+}
+
+# ── batched unit properties (alpha-engine-config-I15519) ───────────────────
+#
+# The timer checks read four to six properties per enabled timer and per
+# triggered service with one `systemctl show` each, on every confirmation
+# sample: on a box with ~100 timers that is several hundred systemctl
+# processes per sample, up to four samples per run, and it outgrew the
+# 120-second budget. unit_props_load reads the same properties for MANY units
+# in ONE `systemctl show`, whose output is one blank-line-separated block per
+# unit. Blocks are keyed on their own `Id=` line, never on position.
+#
+# unit_prop UNIT PROP sets UNIT_PROP_VALUE and returns 0 when UNIT's block was
+# loaded; it returns 1 when it was not (an alias whose Id differs, a unit
+# systemd did not answer for, a fake systemctl in a test), and the caller then
+# falls back to its own single-unit `systemctl show`, exactly as before.
+declare -A UNIT_PROP=()
+UNIT_PROP_VALUE=""
+unit_props_load() {
+    local units="$1" p out line id="" kv
+    shift
+    local -a pargs=(-p Id)
+    local -a block=()
+    for p in "$@"; do pargs+=(-p "$p"); done
+    UNIT_PROP=()
+    [ -n "${units// /}" ] || return 0
+    # shellcheck disable=SC2086 # the unit list is space-separated unit names
+    out=$(systemctl show $units "${pargs[@]}" 2>/dev/null) || true
+    while IFS= read -r line; do
+        if [ -z "$line" ]; then
+            if [ -n "$id" ]; then
+                UNIT_PROP["${id}|"]=1
+                for kv in ${block[@]+"${block[@]}"}; do
+                    UNIT_PROP["${id}|${kv%%=*}"]="${kv#*=}"
+                done
+            fi
+            id=""; block=()
+            continue
+        fi
+        case "$line" in Id=*) id="${line#Id=}" ;; esac
+        block+=("$line")
+    done <<< "${out}"$'\n'
+    return 0
+}
+unit_prop() {
+    UNIT_PROP_VALUE=""
+    [ -n "${UNIT_PROP["${1}|"]+set}" ] || return 1
+    UNIT_PROP_VALUE="${UNIT_PROP["${1}|${2}"]:-}"
+    return 0
 }
 
 # classify_identity — decide whether ONE unit's User=/Group= makes it
@@ -623,7 +712,7 @@ classify_install_start_dependency() {
 install_start_dependency_scan() {
     INSTALL_START_DEP_FINDINGS=""
     INSTALL_START_DEP_MEASURED=0
-    local units t props _k _v svc line
+    local units t props _k _v svc line enabled=""
     local requires requisite bindsto wants
     units=$(systemctl list-unit-files --type=timer --no-legend 2>/dev/null | awk '{print $1}')
     if [ -z "$units" ]; then
@@ -637,7 +726,21 @@ install_start_dependency_scan() {
         # for them, which would otherwise trip the unreadable guard every run.
         case "$t" in *@.timer) continue ;; esac
         systemctl is-enabled --quiet "$t" 2>/dev/null || continue
-        props=$(systemctl show "$t" -p Unit -p Requires -p Requisite -p BindsTo -p Wants 2>/dev/null)
+        enabled="${enabled}${t} "
+    done
+    # One `systemctl show` for every enabled timer (alpha-engine-config-I15519);
+    # a timer whose block did not come back is read on its own, as before.
+    unit_props_load "$enabled" Unit Requires Requisite BindsTo Wants
+    for t in $enabled; do
+        if unit_prop "$t" Unit; then
+            props="Unit=${UNIT_PROP_VALUE}"
+            unit_prop "$t" Requires;  props="${props}"$'\n'"Requires=${UNIT_PROP_VALUE}"
+            unit_prop "$t" Requisite; props="${props}"$'\n'"Requisite=${UNIT_PROP_VALUE}"
+            unit_prop "$t" BindsTo;   props="${props}"$'\n'"BindsTo=${UNIT_PROP_VALUE}"
+            unit_prop "$t" Wants;     props="${props}"$'\n'"Wants=${UNIT_PROP_VALUE}"
+        else
+            props=$(systemctl show "$t" -p Unit -p Requires -p Requisite -p BindsTo -p Wants 2>/dev/null)
+        fi
         if [ -z "$props" ]; then
             INSTALL_START_DEP_FINDINGS="${INSTALL_START_DEP_FINDINGS}watchdog: cannot read start-dependencies of $t"$'\n'
             continue
@@ -681,6 +784,33 @@ install_start_dependency_scan() {
 install_start_dependency_problems() {
     [ -n "$INSTALL_START_DEP_FINDINGS" ] && printf '%s\n' "$INSTALL_START_DEP_FINDINGS"
     return 0
+}
+
+# timer_enablement_scan — which timers the dead-man loop judges, read ONCE per
+# run before the confirmation samples (alpha-engine-config-I15519), for the
+# same reason install_start_dependency_scan is: snapshot_problems is sampled up
+# to RETRY_ATTEMPTS times, and re-running ~100 `systemctl is-enabled` calls per
+# sample for a set that cannot change inside a 12-second window was a large
+# part of what pushed the run past its 120-second budget.
+#
+#   TIMER_UNITS_LISTED=0  list-unit-files returned nothing: the loop reports
+#                         its enumeration failure exactly as before.
+#   ENABLED_TIMER_UNITS   space-terminated: every non-template timer that
+#                         `systemctl is-enabled --quiet` accepts.
+TIMER_UNITS_LISTED=0
+ENABLED_TIMER_UNITS=""
+timer_enablement_scan() {
+    local units t
+    TIMER_UNITS_LISTED=0
+    ENABLED_TIMER_UNITS=""
+    units=$(systemctl list-unit-files --type=timer --no-legend 2>/dev/null | awk '{print $1}')
+    [ -n "$units" ] || return 0
+    TIMER_UNITS_LISTED=1
+    for t in $units; do
+        case "$t" in *@.timer) continue ;; esac
+        systemctl is-enabled --quiet "$t" 2>/dev/null || continue
+        ENABLED_TIMER_UNITS="${ENABLED_TIMER_UNITS}${t} "
+    done
 }
 
 # human_age — seconds as a compact age ("45m", "31h", "9d") for alert text.
@@ -1073,6 +1203,22 @@ unmonitored_enabled_services() {
         unmonitored="${unmonitored}${n} "
     done
     printf '%s' "$unmonitored"
+}
+
+# release_capped_problem UNIT ACTIVE_STATE UNIT_FILE_STATE
+#
+# The liveness verdict for one budget.yaml::release_capped unit, pure so it is
+# testable without systemd. Those units have no [Install] section and are
+# started only by their release gate (activate_gen.py `enable --now`), so
+# `inactive` with a static unit file is the gate's intended state, not an outage.
+release_capped_problem() {
+    local unit="$1" active="$2" file_state="$3"
+    case "$active" in
+        active|activating|reloading|deactivating) ;;
+        failed) echo "service down: $unit (failed; release-capped)" ;;
+        *) [ "$file_state" = enabled ] && echo "service down: $unit (enabled but $active; release-capped)" ;;
+    esac
+    return 0
 }
 
 # unit_is_covered UNIT MONITORED_SERVICES COVERED_TIMER_SERVICES
@@ -2809,6 +2955,7 @@ snapshot_problems() {
     # first reboot in 53 days — alpha-engine-config-I4790).
     # Alert-only, never auto-enable — a deliberately-disabled unit (e.g.
     # a service being decommissioned) must not be silently re-enabled.
+    section_start services
     workload_pause_unit_problems
     local s
     for s in "${SERVICES[@]}"; do
@@ -2819,6 +2966,14 @@ snapshot_problems() {
         else
             echo "service down: $s"
         fi
+    done
+    # Release-capped units (Gen's native units): their release gate starts and
+    # stops them, so a stopped one is an outage only when it is enabled. A
+    # `failed` one is always reported: no gate leaves a unit failed on purpose.
+    for s in "${RELEASE_CAPPED[@]}"; do
+        workload_is_paused "$s" && continue
+        release_capped_problem "$s" "$(systemctl show "$s" -p ActiveState --value 2>/dev/null)" \
+            "$(systemctl is-enabled "$s" 2>/dev/null)"
     done
 
     # Unit identity resolvability.
@@ -2870,6 +3025,8 @@ snapshot_problems() {
     # (1.7x)"). Emitting them verbatim would produce a problem that can never
     # confirm and therefore never alerts -- a guard that looks wired and is not,
     # which is the same defect this block exists to correct.
+    section_end services
+    section_start budget_installed
     if [ -r "$BUDGET_CHECK" ]; then
         local budget_out budget_rc
         budget_out=$(flock -s "$MEMORY_BUNDLE_ROOT/.lock" "$VENV_PY" "$BUDGET_CHECK" --installed --quiet 2>&1)
@@ -2916,6 +3073,7 @@ snapshot_problems() {
     # Manifest presence. Reported as a problem in its own right: running on the
     # fallback list means coverage is frozen at whatever was hardcoded here,
     # which is the drift this mechanism exists to end.
+    section_end budget_installed
     if [ "${MANIFEST_OK:-0}" -ne 1 ]; then
         echo "watchdog: service manifest missing ($MANIFEST) — using stale fallback list"
     fi
@@ -2930,8 +3088,11 @@ snapshot_problems() {
     # what, and cannot distinguish a new app service from OS plumbing — a
     # count-based version of this check false-alarmed on dbus aliases and the
     # CloudWatch agent when first deployed 2026-07-27.
-    local unmonitored
-    unmonitored=$(unmonitored_enabled_services /etc/systemd/system "${SERVICES[*]} ${MONITOR_EXCLUDE[*]:-}")
+    # Read once per run, before the samples (UNMONITORED_SERVICES below the
+    # function definitions; alpha-engine-config-I15519): two systemctl calls per
+    # unit file under /etc/systemd/system, per sample, for a set that cannot
+    # change inside the confirmation window.
+    local unmonitored="${UNMONITORED_SERVICES:-}"
     if [ -n "${unmonitored:-}" ]; then
         echo "watchdog: unmonitored enabled service(s): ${unmonitored%% } — add to budget.yaml or manifest_exclude"
     fi
@@ -2975,13 +3136,36 @@ snapshot_problems() {
         staleness_ok=0
         [ "${MANIFEST_OK:-0}" -eq 1 ] && echo "watchdog: timer dead-man thresholds absent from manifest — re-run install-box-health.sh"
     fi
-    timer_units=$(systemctl list-unit-files --type=timer --no-legend 2>/dev/null | awk '{print $1}')
-    if [ -z "$timer_units" ]; then
+    section_start timers
+    # Enumerated and enablement-filtered once per run (timer_enablement_scan).
+    timer_units=""
+    [ "${TIMER_UNITS_LISTED:-0}" -eq 1 ] && timer_units="${ENABLED_TIMER_UNITS:-}"
+    if [ "${TIMER_UNITS_LISTED:-0}" -ne 1 ]; then
         # Fail loud: an empty enumeration is a watchdog malfunction, not a box
         # with no timers. Silently checking nothing is how this whole class of
         # gap presents as green.
         echo "watchdog: timer enumeration returned no units (cannot verify timers)"
     fi
+    # Every property this loop reads, for every timer and then for every
+    # service those timers trigger, in TWO `systemctl show` calls per sample
+    # instead of up to five per timer (alpha-engine-config-I15519). A unit
+    # whose block did not come back is read on its own, exactly as before.
+    local _tf_live="" _svc_live="" _t_svc
+    local -A _tprops=() _sprops=()
+    for t in $timer_units; do
+        workload_is_paused "$t" && continue
+        _tf_live="${_tf_live}${t} "
+    done
+    unit_props_load "$_tf_live" ActiveState SubState NextElapseUSecRealtime \
+        NextElapseUSecMonotonic LastTriggerUSec Unit
+    for _k in "${!UNIT_PROP[@]}"; do _tprops["$_k"]="${UNIT_PROP[$_k]}"; done
+    for t in $_tf_live; do
+        _t_svc="${_tprops["${t}|Unit"]:-}"
+        [ -n "$_t_svc" ] && _svc_live="${_svc_live}${_t_svc} "
+    done
+    unit_props_load "$_svc_live" Result InactiveExitTimestamp ActiveState
+    for _k in "${!UNIT_PROP[@]}"; do _sprops["$_k"]="${UNIT_PROP[$_k]}"; done
+    UNIT_PROP=()
     for t in $timer_units; do
         # Bare TEMPLATE units (`foo@.timer`) are not schedulable — only their
         # instances are, and an enabled instance gets its own `foo@bar.timer`
@@ -2991,17 +3175,25 @@ snapshot_problems() {
         # refresh-policy-routes@.timer did exactly that in pre-merge testing.
         case "$t" in *@.timer) continue ;; esac
         workload_is_paused "$t" && continue  # checked against its declared-off state above
-        # A timer that is not enabled is deliberately parked, not broken.
-        systemctl is-enabled --quiet "$t" 2>/dev/null || continue
+        # A timer that is not enabled is deliberately parked, not broken: the
+        # list is already filtered on `is-enabled` (timer_enablement_scan).
         # One show call carries every property both checks need.
         #
         # `--timestamp=unix` is NOT used here: it does not apply to
         # LastTriggerUSec (verified on systemd 252 — the property still renders
         # "Tue 2026-07-28 17:03:35 UTC"), so relying on it silently fed a
         # timestamp string into integer arithmetic. Converted explicitly below.
-        props=$(systemctl show "$t" -p ActiveState -p SubState \
-                    -p NextElapseUSecRealtime -p NextElapseUSecMonotonic \
-                    -p LastTriggerUSec -p Unit 2>/dev/null)
+        if [ -n "${_tprops["${t}|"]+set}" ]; then
+            props="ActiveState=${_tprops["${t}|ActiveState"]:-}"$'\n'"SubState=${_tprops["${t}|SubState"]:-}"
+            props="${props}"$'\n'"NextElapseUSecRealtime=${_tprops["${t}|NextElapseUSecRealtime"]:-}"
+            props="${props}"$'\n'"NextElapseUSecMonotonic=${_tprops["${t}|NextElapseUSecMonotonic"]:-}"
+            props="${props}"$'\n'"LastTriggerUSec=${_tprops["${t}|LastTriggerUSec"]:-}"
+            props="${props}"$'\n'"Unit=${_tprops["${t}|Unit"]:-}"
+        else
+            props=$(systemctl show "$t" -p ActiveState -p SubState \
+                        -p NextElapseUSecRealtime -p NextElapseUSecMonotonic \
+                        -p LastTriggerUSec -p Unit 2>/dev/null)
+        fi
         if [ -z "$props" ]; then
             echo "watchdog: cannot read timer state: $t"
             continue
@@ -3035,11 +3227,19 @@ snapshot_problems() {
         budget="${TIMER_MAX_STALENESS[$t]:-}"
         # Result of the unit this timer triggers, not of the timer itself.
         result=""
-        [ -n "$svc" ] && result=$(systemctl show "$svc" -p Result --value 2>/dev/null)
+        if [ -n "$svc" ] && [ -n "${_sprops["${svc}|"]+set}" ]; then
+            result="${_sprops["${svc}|Result"]:-}"
+        elif [ -n "$svc" ]; then
+            result=$(systemctl show "$svc" -p Result --value 2>/dev/null)
+        fi
         # Failing-run identity (alpha-engine-config-I7677): only fetched when
         # there IS a triggered service, same guard as Result above.
         inactive_exit_raw=""
-        [ -n "$svc" ] && inactive_exit_raw=$(systemctl show "$svc" -p InactiveExitTimestamp --value 2>/dev/null)
+        if [ -n "$svc" ] && [ -n "${_sprops["${svc}|"]+set}" ]; then
+            inactive_exit_raw="${_sprops["${svc}|InactiveExitTimestamp"]:-}"
+        elif [ -n "$svc" ]; then
+            inactive_exit_raw=$(systemctl show "$svc" -p InactiveExitTimestamp --value 2>/dev/null)
+        fi
         # Convert systemd's human timestamp to epoch. Guarded on non-empty
         # because `date -d ""` returns TODAY'S MIDNIGHT and exits 0 — a
         # never-triggered timer would otherwise acquire a plausible, wrong
@@ -3055,7 +3255,11 @@ snapshot_problems() {
         # classify_timer_staleness (alpha-engine-config-I8359). Same guard as
         # Result above: only meaningful when there is a triggered service.
         svc_active=""
-        [ -n "$svc" ] && svc_active=$(systemctl show "$svc" -p ActiveState --value 2>/dev/null)
+        if [ -n "$svc" ] && [ -n "${_sprops["${svc}|"]+set}" ]; then
+            svc_active="${_sprops["${svc}|ActiveState"]:-}"
+        elif [ -n "$svc" ]; then
+            svc_active=$(systemctl show "$svc" -p ActiveState --value 2>/dev/null)
+        fi
 
         # This timer's service is now COVERED — by this check, whatever it
         # concludes. Recorded before the verdict, not after: coverage is a
@@ -3115,7 +3319,9 @@ snapshot_problems() {
             "$inactive_exit_raw" "$next_real" "$svc_active" "$(alerted_timer_finding "$t")" \
             "$driver"
     done
+    section_end timers
 
+    section_start failed_units
     # ── failed-unit backstop (a failed unit NO enumeration in this file reaches) ──
     #
     # THE DEFECT THIS CLOSES, and it is the worst class this file can carry:
@@ -3164,7 +3370,7 @@ snapshot_problems() {
         while IFS= read -r fu; do
             fu="${fu%% *}"
             [ -n "$fu" ] || continue
-            [ "$(unit_is_covered "$fu" "${SERVICES[*]}" "$covered_timer_svcs")" = "no" ] || continue
+            [ "$(unit_is_covered "$fu" "${SERVICES[*]} ${RELEASE_CAPPED[*]}" "$covered_timer_svcs")" = "no" ] || continue
             fu_result=$(systemctl show "$fu" -p Result --value 2>/dev/null)
             # A skipped ExecCondition is not a failure (alpha-engine-config-I14071).
             [ "$fu_result" = "exec-condition" ] && continue
@@ -3192,6 +3398,8 @@ snapshot_problems() {
         done <<< "$failed_units"
     fi
 
+    section_end failed_units
+    section_start memory_pressure_and_state
     # ── per-service cgroup memory pressure (alpha-engine-config-I4512) ─────
     # The 2026-07-27 failure: two services (litellm-proxy, llm-egress-proxy)
     # were pinned at their MemoryHigh ceiling with memory.pressure ~60% and
@@ -3317,6 +3525,8 @@ snapshot_problems() {
         fi
     fi
 
+    section_end memory_pressure_and_state
+    section_start ports_and_http
     # listening ports (mnemon/bun has no systemd unit here, so port is the probe).
     if [ -z "$SS_BIN" ]; then
         # Fail loud: a missing probe tool is a watchdog malfunction, NOT a port
@@ -3342,16 +3552,30 @@ snapshot_problems() {
     http_liveness_problems
     check_alert_drain_liveness
     check_morning_signal_sync_drift
+    section_end ports_and_http
     install_start_dependency_problems
 }
 
 # Gauges flow on every tick regardless of health outcome (see emit_metrics).
+section_start emit_metrics
 emit_metrics
+section_end emit_metrics
 
 # The live systemd start-dependency graph, read ONCE per run — before
 # snapshot_problems, whose four confirmation samples then replay the same cached
 # result (alpha-engine-config-I9062).
+section_start install_start_dependency_scan
 install_start_dependency_scan
+section_end install_start_dependency_scan
+
+# The enabled-timer list and the unmonitored-service list, read ONCE per run
+# for the same reason (alpha-engine-config-I15519): see timer_enablement_scan.
+section_start timer_enablement_scan
+timer_enablement_scan
+section_end timer_enablement_scan
+section_start unmonitored_services_scan
+UNMONITORED_SERVICES=$(unmonitored_enabled_services /etc/systemd/system "${SERVICES[*]} ${RELEASE_CAPPED[*]} ${MONITOR_EXCLUDE[*]:-}")
+section_end unmonitored_services_scan
 
 # ... and the count as a NUMBER, published HERE rather than beside the other
 # problem-derived gauges further down, because the all-healthy path `exit 0`s
@@ -3387,6 +3611,7 @@ fi
 #
 # Unconditional on health, like emit_metrics above: a surface that publishes
 # only when something is wrong cannot be distinguished from one that has died.
+section_start headroom_publish
 if [ -r "$BUDGET_CHECK" ]; then
     flock -s "$MEMORY_BUNDLE_ROOT/.lock" "$VENV_PY" "$BUDGET_CHECK" --emit-check --quiet >/dev/null 2>&1
     emit_check_rc=$?
@@ -3402,6 +3627,7 @@ if [ -r "$BUDGET_CHECK" ]; then
     fi
     unset emit_check_rc
 fi
+section_end headroom_publish
 
 # Re-baseline the throttle counters on the way out — once per RUN, after every
 # confirmation sample has read the OLD baseline. An EXIT trap rather than a
@@ -3413,7 +3639,9 @@ trap throttle_baseline_write EXIT
 
 # Confirm-on-retry: keep only problems present in EVERY sample. The common
 # all-healthy path takes a single sample and exits without added latency.
+section_start sample_1
 confirmed=$(snapshot_problems)
+section_end sample_1
 if [ -z "$confirmed" ]; then
     publish_verdict 0
     publish_unalerted 0
@@ -3426,7 +3654,9 @@ fi
 attempt=1
 while [ "$attempt" -lt "$RETRY_ATTEMPTS" ] && [ -n "$confirmed" ]; do
     sleep "$RETRY_DELAY"
+    section_start "sample_$((attempt + 1))"
     next=$(snapshot_problems)
+    section_end "sample_$((attempt + 1))"
     # Intersection: problems present in BOTH the running set and this fresh
     # sample, matched on IDENTITY and carrying the fresher line — see
     # problem_identity for the mid-window flap that a byte-identical `comm -12`
@@ -3695,7 +3925,18 @@ publish_per_condition() {
     while IFS= read -r key; do
         [ -n "$key" ] || continue
         grouped=$(printf '%s' "$keys" | awk -F'\t' -v k="$key" '$1 == k { print $2 }')
-        publish_problems "$severity" "$dedup_min" "$prefix" "$grouped" "$key"
+        # ONE SEND PER OPEN ALERT (alpha-engine-config-I14071, Brian's
+        # 2026-11-06 ruling). The opening page went to the channel; a tick that
+        # finds the SAME identity still standing is a repeat, and the hourly
+        # dedup window used to re-send it to Telegram (58 `still_open` sends
+        # in 2026-11-28..12-05, disk critical and console HTTP). It now goes to
+        # the console envelope and the alert log only. Not a loosening: the
+        # condition is still published at the same severity and window, the
+        # alarm and the opening page are untouched, and a console render
+        # failure falls back to the channel (console_route_fallback).
+        local _dest=channel
+        [ "$(alerted_state_lifecycle "$key")" = "still_open" ] && _dest=console
+        publish_problems "$severity" "$dedup_min" "$prefix" "$grouped" "$key" "$_dest"
     done < <(printf '%s' "$keys" | cut -f1 | awk '!seen[$0]++')
 }
 

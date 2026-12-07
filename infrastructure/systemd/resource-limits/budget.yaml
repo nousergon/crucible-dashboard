@@ -1327,6 +1327,54 @@ timer_jobs:
       to the average would OOM the full-episode-plus-TTS path that produces the
       224. Timer-job caps total 1250 -> 880 MB against ~2246 MB of headroom.
 
+# ── Capped by a pinned release, counted here (Gen) ────────────────────────
+#
+# These units carry a MemoryMax that a qualified release owns: nous-ergon-ops
+# scripts/native_router/prepare_gen_release.py renders it into the unit file
+# itself from APPROVED_CAPS, and the release's qualification binds the unit
+# bytes. So they are NOT `services:` -- install-resource-limits.sh would render
+# a 99-resource-limits.conf over the release unit and change the bytes the
+# qualification bound -- and NOT `observe_only:`, which would leave their caps
+# out of the T1-1 aggregate.
+#
+# What this class does instead (check_memory_budget.py / systemd_memory.py):
+#   - counts each memory_max in the T1-1 aggregate, installed or not;
+#   - refuses admission unless a loaded unit's MemoryMax equals memory_max
+#     exactly (a missing, `infinity` or different value refuses, and so does a
+#     unit systemd cannot report); a unit systemd reports not-found holds no
+#     memory and is admitted with its cap still reserved;
+#   - is never rendered by install-resource-limits.sh, which reads `services:`
+#     only.
+#
+# Caps: Brian's 2026-12-06 ruling, alpha-engine-config#14905 comment
+# 7463127705, proposal (e) -- router 768M, proxy 256M, bridge 32M, gen 384M --
+# matching APPROVED_CAPS in prepare_gen_release.py. Swap: the release unit
+# templates (native-router, ne-native-proxy, ne-native-egress-bridge,
+# teammates/gen .service.example) set no MemorySwapMax, so none is declared or
+# checked here. Change a cap only with the release that carries it.
+release_capped:
+  - unit: ne-native-router.service
+    memory_max: 768M
+    reason: Gen native router; MemoryMax set by the pinned Gen release unit file.
+  - unit: ne-native-proxy.service
+    memory_max: 256M
+    reason: Gen native subscription egress proxy; MemoryMax set by the pinned Gen release unit file.
+  - unit: ne-native-egress-bridge.service
+    memory_max: 32M
+    reason: Gen native worker socket bridge; MemoryMax set by the pinned Gen release unit file.
+  - unit: nous-ergon-gen.service
+    memory_max: 384M
+    reason: Gen standalone Slack teammate; MemoryMax set by the pinned Gen release unit file.
+  # Praxis's always-on worker (2026-12-07). Until then praxis-run.service was a one-shot
+  # in nebatch.slice; an always-on service may not be a batch member, so its cap moves
+  # here. 2G is the MemoryMax its unit already ran under, unchanged: the unit file is
+  # installed only by the pinned Praxis install (nous-ergon-ops install-praxis.sh), whose
+  # install id binds the unit bytes. It runs the worker supervisor and its parallel
+  # claim slots, with their Git and check children, inside that one cap.
+  - unit: praxis-run.service
+    memory_max: 2G
+    reason: Praxis always-on worker; MemoryMax set by the pinned Praxis install's unit file.
+
 # ── Observed, deliberately uncapped (alpha-engine-config-I5276) ───────────
 #
 # Everything in `services:` above carries a declared cap. These two do not, and
@@ -1376,6 +1424,20 @@ observe_only:
       over 15 days — the smallest footprint on the box. A cap here would be
       ceremony: there is no plausible growth path it would catch that the
       box-level MemAvailable alarm would not.
+  - unit: box-ci-runner.service
+    reason: >-
+      Not capped here by decision, 2026-12-02: capped as a whole by its own
+      slice. The box's ephemeral GitHub Actions runner (GHA consolidation
+      option R, Brian 2026-12-02 17:05Z; alpha-engine-config-I15203) runs one
+      aec/ops test-suite job per start under box-ci.slice, codified in
+      nous-ergon-ops alpha-engine-dashboard/live/infrastructure/systemd/:
+      MemoryHigh=2560M, MemoryMax=3G, MemorySwapMax=512M, CPUQuota=100% (one
+      of two vCPU), CPUWeight=20. The slice, not the unit, is the right cap:
+      every process a job forks lives under it, and the job's peak is the
+      suite's, not the runner's. A per-unit cap rendered here would sit
+      beside the slice's and add a second number to keep in step. Observed
+      so its peaks are recorded and the disposition can be revisited against
+      evidence.
 
 # Exact platform services observed separately from the application budget.
 # A new name in the live inventory needs its own classification and rationale.

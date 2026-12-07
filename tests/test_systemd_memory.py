@@ -157,3 +157,31 @@ def test_deactivating_application_without_a_cgroup_still_needs_its_pause_verifie
     snapshot = memory.reconcile(spec, services, {}, root,
                                 unit_state=lambda _unit: ("deactivating", "stop-sigterm"))
     assert any(f.startswith("worker.service: application has no cgroup") for f in snapshot.findings)
+
+
+def test_restart_unit_waiting_out_restartsec_without_a_cgroup_is_not_a_gap(root):
+    # 2026-12-04: box-ci-runner.service (Restart=always, RestartSec=60) was listed as
+    # activating/auto-restart with no ControlGroup in 199 of 288 samples; each one made
+    # emit-service-memory exit 2 as an incomplete sample. No process runs in that state.
+    spec: memory.ObservationSpec = {
+        "services": [{"unit": "app.service", "memory_high": "80M", "memory_max": "100M"}],
+        "observe_only": [{"unit": "runner.service", "reason": "capped by its own slice"}],
+    }
+    waiting = memory.Service("runner.service", frozenset({"runner.service"}), "loaded", "activating",
+                             "simple", "", "static", "", 0, substate="auto-restart")
+    services = {"app.service": service("app.service", APP_GROUP), "runner.service": waiting}
+    snapshot = memory.reconcile(spec, services, {}, root)
+    assert snapshot.findings == []
+    assert snapshot.rows["runner.service"].state == "inactive"
+
+
+def test_activating_unit_without_a_cgroup_outside_auto_restart_keeps_the_finding(root):
+    spec: memory.ObservationSpec = {
+        "services": [{"unit": "app.service", "memory_high": "80M", "memory_max": "100M"}],
+        "observe_only": [{"unit": "runner.service", "reason": "capped by its own slice"}],
+    }
+    starting = memory.Service("runner.service", frozenset({"runner.service"}), "loaded", "activating",
+                              "simple", "", "static", "", 0, substate="start-pre")
+    services = {"app.service": service("app.service", APP_GROUP), "runner.service": starting}
+    snapshot = memory.reconcile(spec, services, {}, root)
+    assert "runner.service: activating service has no readable ControlGroup" in snapshot.findings

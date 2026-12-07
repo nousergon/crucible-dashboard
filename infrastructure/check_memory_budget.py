@@ -84,7 +84,7 @@ if __name__ == "__main__" and not __package__:
     from batch_memory import BATCH_PROFILE, MIB, BatchProfile, load_batch_profile
     from systemd_memory import (
         CGROUP_ROOT, BatchObservation, BudgetedUnit, MemoryBudget, ObservationSpec,
-        Snapshot, capture, cgroup_path, service_names,
+        Snapshot, capture, cgroup_path, release_capped_caps, service_names,
     )
     from workload_pauses import (
         WorkloadPause, load_workload_pauses,
@@ -93,7 +93,7 @@ else:
     from infrastructure.batch_memory import BATCH_PROFILE, MIB, BatchProfile, load_batch_profile
     from infrastructure.systemd_memory import (
         CGROUP_ROOT, BatchObservation, BudgetedUnit, MemoryBudget, ObservationSpec,
-        Snapshot, capture, cgroup_path, service_names,
+        Snapshot, capture, cgroup_path, release_capped_caps, service_names,
     )
     from infrastructure.workload_pauses import (
         WorkloadPause, load_workload_pauses,
@@ -1735,7 +1735,7 @@ def main() -> int:
                 return 3
             print(json.dumps(collect_proposals(spec), indent=2))
             return 0
-        return check_budget(args, spec, snapshot, pauses)
+        return check_budget(args, spec, snapshot, pauses, ram_from_box=profile is not None)
     finally:
         if token is not None:
             _CGROUP_PATHS.reset(token)
@@ -1883,8 +1883,15 @@ def admission_findings(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int) -> l
         parse_bytes(row.memory_max) for row in snapshot.rows.values()
         if row.classification == "paused-application" and row.memory_max is not None
     )
-    if service_caps + retained > cap_limit:
-        reports.append(f"aggregated application and retained resume caps exceed {cap_limit / MIB:g} MiB (T1-1)")
+    # Release-capped units count at their declared cap whether or not they run:
+    # reconcile() refuses any loaded MemoryMax that differs from it, so the
+    # declared value is the cap the unit would run under.
+    release_caps = sum(release_capped_caps(spec).values())
+    if service_caps + retained + release_caps > cap_limit:
+        reports.append(
+            f"aggregated application, release-capped and retained resume caps exceed "
+            f"{cap_limit / MIB:g} MiB (T1-1)"
+        )
     if has_profile or spec.get("timer_jobs"):
         reports.extend(batch_capacity(spec, snapshot, ram_mb).findings)
     return list(dict.fromkeys(reports))
@@ -1952,6 +1959,7 @@ def memory_sample(spec: MemoryBudget, snapshot: Snapshot, meminfo: pathlib.Path)
 
 def check_budget(
     args: argparse.Namespace, spec: MemoryBudget, snapshot: Snapshot | None, pauses: dict[str, WorkloadPause],
+    *, ram_from_box: bool = False,
 ) -> int:
     installed = snapshot is not None
     uses_batch_profile = snapshot is not None and (
@@ -2089,6 +2097,22 @@ def check_budget(
                 total_bytes += retained
                 total_bytes_credited += retained
                 rows.append((unit, retained))
+
+    # Release-capped units (Gen) count in the sum at their declared caps
+    # wherever the RAM figure is the box's own: live MemTotal, or the batch
+    # profile's expected_ram_mib. budget.yaml's ram_mb predates the box resize
+    # that profile records, so off-box without a profile they are listed but
+    # not summed. That adds no bound the file did not already have; the
+    # on-box --declared, --installed and --preflight runs all sum them.
+    # Their loaded MemoryMax is compared in reconcile(), which reports a
+    # mismatch through snapshot.findings / admission_findings above.
+    release_caps = release_capped_caps(spec)
+    count_release = installed or ram_from_box
+    if count_release:
+        for unit, cap in release_caps.items():
+            total_bytes += cap
+            total_bytes_credited += cap
+            rows.append((unit, cap))
 
     timer_jobs = spec.get("timer_jobs") or []
 
@@ -2263,6 +2287,10 @@ def check_budget(
         for unit, b in sorted(rows, key=lambda r: -r[1]):
             suffix = " (declared off, observed 0 MiB)" if unit in verified_pauses else ""
             print(f"  {unit:<28} {b // 1024**2:>5} MB{suffix}")
+        if not count_release:
+            for unit, cap in sorted(release_caps.items(), key=lambda r: -r[1]):
+                print(f"  [release] {unit:<18} {cap // 1024**2:>5} MB  "
+                      f"summed on-box against the box's RAM")
         cap_verdict = "OVER" if over else "within declared overcommit"
         if not over and snapshot is not None and (snapshot.findings or snapshot.admission_findings):
             cap_verdict = "unproven, incomplete admission coverage"

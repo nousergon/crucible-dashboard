@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import time
 from collections.abc import Callable
@@ -36,6 +37,13 @@ _STOPPED_SUBSTATES = {"exited", "dead", "failed"}
 # ActiveState values systemd reports while a unit's cgroup is being torn down or
 # has just been. The cgroup is already gone, so the unit holds no memory.
 _STOPPING_ACTIVE = {"deactivating"}
+# SubState values in which a listed unit runs no process. `auto-restart` is a
+# Restart= unit waiting out RestartSec (ActiveState=activating): systemd has
+# removed its cgroup, so it holds no memory. Measured 2026-12-04 on
+# i-09b539c844515d549: box-ci-runner.service (Restart=always, RestartSec=60)
+# sat there in 199 of 288 samples, and each read as "activating service has no
+# readable ControlGroup", so emit-service-memory exited 2 (incomplete sample).
+_NO_PROCESS_SUBSTATES = {"exited", "auto-restart"}
 _LOCAL_UNITS = ("/etc/systemd/system/", "/run/systemd/system/", "/usr/local/lib/systemd/system/")
 # Running work is measured load, not a reason to refuse (Brian, 2026-12-02,
 # alpha-engine-config-I15079 option A). The box is never quiet: the deploy runs
@@ -46,6 +54,12 @@ _LOCAL_UNITS = ("/etc/systemd/system/", "/run/systemd/system/", "/usr/local/lib/
 _DEPLOY_SCOPE = re.compile(r"/system\.slice/dash-deploy-[0-9a-f]{7,40}\.scope")
 _LOGIN_SLICE = re.compile(r"/user\.slice/user-[0-9]+\.slice")
 _LOGIN_CHILD = re.compile(r"user@[0-9]+\.service|session-[A-Za-z0-9]+\.scope")
+# `release_capped:` declarations and the classes whose units must always be in
+# the inventory. A release-capped unit is listed even before its release is
+# installed: systemd then answers LoadState=not-found, which is a known absence.
+_MANDATORY_CLASSES = {"application", "batch", "release-capped"}
+_SIZE = re.compile(r"([1-9][0-9]*)([KMG]?)", re.ASCII)
+_SIZE_UNITS = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3}
 _SETTLE_ATTEMPTS = 5
 _SETTLE_DELAY_S = 0.1
 
@@ -84,10 +98,16 @@ class ClassifiedUnit(UnitName):
     reason: str
 
 
+class ReleaseCappedUnit(ClassifiedUnit):
+    """A unit whose MemoryMax a pinned release owns, not install-resource-limits.sh."""
+    memory_max: str
+
+
 class _ObservationOptions(TypedDict, total=False):
     timer_jobs: list[BudgetedUnit] | None
     headroom_warn_fraction: float | str
     observe_only: list[ClassifiedUnit]
+    release_capped: list[ReleaseCappedUnit]
     infrastructure_services: list[ClassifiedUnit]
     timers: list[UnitName]
 
@@ -214,9 +234,24 @@ class Snapshot:
                 for unit in row.members}
 
 
+# Where the host's administration tools live. `ss` (iproute) is in /usr/sbin on
+# Amazon Linux, and callers may run this checker with a minimal PATH: the Gen
+# qualification and activation preflights pass PATH=/usr/bin:/bin, so a bare
+# `ss` was "No such file or directory" and the whole capture was discarded
+# (alpha-engine-config-I14905, 2026-12-07). The caller's PATH still wins.
+_SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def _resolve(tool: str) -> str:
+    found = shutil.which(tool) or shutil.which(tool, path=_SYSTEM_PATH)
+    if found is None:
+        raise RuntimeError(f"{tool} is not installed (searched PATH and {_SYSTEM_PATH})")
+    return found
+
+
 def _command(*args: str) -> str:
     result = subprocess.run(
-        args, text=True, capture_output=True, timeout=15,
+        (_resolve(args[0]), *args[1:]), text=True, capture_output=True, timeout=15, check=False,
         env={**os.environ, "LC_ALL": "C"},
     )
     if result.returncode:
@@ -640,11 +675,46 @@ def _unowned_cgroups(
     return inventory
 
 
+def release_cap_bytes(entry: ReleaseCappedUnit) -> int:
+    """Parse a declared release cap. Anything but a finite size is refused."""
+    match = _SIZE.fullmatch(str(entry.get("memory_max", "")).strip())
+    if match is None:
+        raise ValueError(f"release-capped: {entry.get('unit')!r} needs a finite memory_max")
+    return int(match.group(1)) * _SIZE_UNITS[match.group(2)]
+
+
+def release_capped_caps(spec: ObservationSpec) -> dict[str, int]:
+    return {entry["unit"]: release_cap_bytes(entry) for entry in spec.get("release_capped") or []}
+
+
+def _release_cap_problem(service: Service, declared: int, live: bool) -> str | None:
+    """Name why a release-capped unit's loaded MemoryMax cannot be admitted.
+
+    The release unit file is the only place the cap is set. A loaded unit must
+    report exactly the declared bytes; anything else, including a missing or
+    `infinity` value, is refused. A unit systemd does not know (not installed
+    yet) holds no memory and its declared cap is still reserved by the caller.
+    """
+    if service.load == "not-found" or (service.load == "masked" and not live):
+        return ("running without a loaded unit file, so its release MemoryMax is unknown"
+                if live else None)
+    if service.load != "loaded":
+        return f"LoadState {service.load or 'unknown'}, so its release MemoryMax is unknown"
+    raw = service.memory_max
+    if not raw.isdecimal():
+        return f"loaded MemoryMax is {raw or 'missing'}, not the declared release cap {declared} bytes"
+    if int(raw) != declared:
+        return f"loaded MemoryMax {raw} bytes differs from the declared release cap {declared} bytes"
+    return None
+
+
 def _declared_classes(spec: ObservationSpec) -> dict[str, tuple[str, str | None]]:
     classes: dict[str, tuple[str, str | None]] = {}
+    release_capped_caps(spec)  # a malformed cap refuses before anything is measured
     groups = (
         ("application", [(row["unit"], None) for row in spec["services"]]),
         ("batch", [(row["unit"], None) for row in spec.get("timer_jobs") or []]),
+        ("release-capped", [(row["unit"], row.get("reason")) for row in spec.get("release_capped") or []]),
         ("observe-only", [(row["unit"], row.get("reason")) for row in spec.get("observe_only") or []]),
         ("infrastructure", [(row["unit"], row.get("reason")) for row in spec.get("infrastructure_services") or []]),
     )
@@ -652,7 +722,7 @@ def _declared_classes(spec: ObservationSpec) -> dict[str, tuple[str, str | None]
         for unit, reason in entries:
             if not _valid_unit(unit) or unit in classes:
                 raise ValueError(f"{group}: invalid or duplicate service {unit!r}")
-            if group in {"observe-only", "infrastructure"} and not reason:
+            if group in {"observe-only", "infrastructure", "release-capped"} and not reason:
                 raise ValueError(f"{group}: {unit} needs an observation rationale")
             classes[unit] = group, reason
     if not any(category == "application" for category, _ in classes.values()):
@@ -809,7 +879,8 @@ def _batch_membership(
         elif service.group and (path is None or unit not in containing or path == paths[unit]):
             issue = f"ControlGroup {service.group!r} is not below the batch slice ControlGroup"
         elif not service.group and (
-            service.main_pid or (service.active not in _INACTIVE and service.substate != "exited")
+            service.main_pid
+            or (service.active not in _INACTIVE and service.substate not in _NO_PROCESS_SUBSTATES)
         ):
             issue = "live batch member has no ControlGroup"
         elif probe and (service.group or service.active not in _INACTIVE):
@@ -913,7 +984,8 @@ def reconcile(
     measure_charge = profile is not None or bool(spec.get("timer_jobs"))
     first = inventory.sample(outer, applications, measure_charge)
     known_paths = set(owners) | inventory.children.keys()
-    mandatory = {unit for unit, (category, _) in classes.items() if category in {"application", "batch"}}
+    mandatory = {unit for unit, (category, _) in classes.items() if category in _MANDATORY_CLASSES}
+    release_caps = release_capped_caps(spec)
     mandatory.update(unit for unit in pauses if unit.endswith(".service"))
     for unit in sorted(mandatory | unique.keys()):
         service = services.get(unit)
@@ -971,13 +1043,13 @@ def reconcile(
                     service, path, group = stopped, None, None
             else:
                 state = "observed"
-        if path is None and (service.active in _INACTIVE or service.substate == "exited"):
+        if path is None and (service.active in _INACTIVE or service.substate in _NO_PROCESS_SUBSTATES):
             state = "between-runs" if service.kind == "oneshot" else "inactive"
             if category == "application":
                 findings.append(f"{unit}: application has no cgroup and is not verified paused")
         elif path is None:
             findings.append(f"{unit}: {service.active} service has no readable ControlGroup")
-        consuming = service.active not in _INACTIVE and service.substate != "exited"
+        consuming = service.active not in _INACTIVE and service.substate not in _NO_PROCESS_SUBSTATES
         live = path is not None or consuming
         installed_application = (
             service.fragment.startswith(_LOCAL_UNITS) or bool(service.triggered_by & declared_timers)
@@ -991,6 +1063,12 @@ def reconcile(
             admission_findings.append(f"{unit}: {reason}")
             if live:
                 findings.append(f"{unit}: {reason}")
+        if category == "release-capped" and declared:
+            problem = _release_cap_problem(service, release_caps[declared[0]], live)
+            if problem is not None:
+                admission_findings.append(f"{unit}: {problem}")
+                if live:
+                    findings.append(f"{unit}: {problem}")
         rows[unit] = Observation(category, state, group, working, live_max, reason, service.load)
 
     last = inventory.sample(outer, applications, measure_charge)
@@ -1031,7 +1109,7 @@ def capture(
     profile: BatchProfile | None = None,
 ) -> Snapshot:
     expected = {unit for unit, (category, _) in _declared_classes(spec).items()
-                if category in {"application", "batch"}}
+                if category in _MANDATORY_CLASSES}
     expected.update(unit for unit in pauses if unit.endswith(".service"))
     ports: set[int] = listener_ports() if any(pause.port is not None for pause in pauses.values()) else set()
     if profile is None:
