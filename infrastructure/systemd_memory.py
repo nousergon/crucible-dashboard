@@ -879,7 +879,8 @@ def _batch_membership(
         elif service.group and (path is None or unit not in containing or path == paths[unit]):
             issue = f"ControlGroup {service.group!r} is not below the batch slice ControlGroup"
         elif not service.group and (
-            service.main_pid or (service.active not in _INACTIVE and service.substate != "exited")
+            service.main_pid
+            or (service.active not in _INACTIVE and service.substate not in _NO_PROCESS_SUBSTATES)
         ):
             issue = "live batch member has no ControlGroup"
         elif probe and (service.group or service.active not in _INACTIVE):
