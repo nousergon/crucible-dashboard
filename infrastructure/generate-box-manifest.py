@@ -57,6 +57,7 @@ Policy: nous-ergon-ops/policies/shared-application-host-policy.md T0-4, T1-6.
 from __future__ import annotations
 
 import argparse
+from typing import cast
 import pathlib
 import sys
 
@@ -181,7 +182,8 @@ def main() -> int:
     # Units whose release, not this repo, starts them (budget.yaml::release_capped:
     # Gen's native units, which only activate_gen.py starts and stops). Monitored
     # for liveness, never excluded: see RELEASE_CAPPED below.
-    release_capped = [e["unit"] for e in spec.get("release_capped") or []]
+    release_capped: list[str] = [str(row["unit"]) for row in cast(
+        "list[dict[str, object]]", spec.get("release_capped") or [])]
     # budget.yaml rows first, then any installed unit that declares its own and
     # has no row here. See the module docstring for why budget.yaml wins a
     # disagreement rather than the unit file.
