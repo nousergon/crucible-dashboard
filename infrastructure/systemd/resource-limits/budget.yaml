@@ -55,8 +55,18 @@
 #   T1-1 (aggregate limits <= RAM), T1-2 (uniform restart semantics),
 #   T1-7 (right-sized instance).
 
-ram_mb: 3839              # t3.medium, as reported by `free -m` total
-reserve_fraction: 0.15    # kernel + page cache headroom => ceiling 3263 MB
+# 2026-11-30 (alpha-engine-config-I14931): 3839 -> 7739 after the approved
+# t3.medium -> m6a.large resize (nous-ergon-ops
+# audits/2026-11-28-gen-delivery/capacity-decision.md), which the box measured
+# from 2026-11-29: service-memory mem_total_mib 7739, and the same 7739 MiB is
+# nous-ergon-ops infrastructure/batch-memory/profile.json expected_ram_mib, the
+# value on-box checks already substitute for this one. Off-box (--declared in
+# CI) still read 3839, so propose-memory-caps.yml derived its proposals against
+# the real 11116 MB overcommit bound and then failed them against a 5514 MB one.
+# The ratios below are unchanged: they are declared fractions of RAM, and the
+# resize decision preserved them ("the same 50% admission gate").
+ram_mb: 7739              # m6a.large, as reported by `free -m` total
+reserve_fraction: 0.15    # kernel + page cache headroom => ceiling 6578 MB
 
 # THE OVERCOMMIT RATIO IS DELIBERATE, MEASURED, AND BOUNDED
 # ---------------------------------------------------------
