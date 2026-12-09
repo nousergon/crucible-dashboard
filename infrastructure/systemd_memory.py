@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TypedDict
+from typing import TypedDict, cast
 
 if __package__:
     from .batch_memory import MIB, BatchGroup, BatchProfile, probe_name
@@ -98,7 +98,13 @@ class ClassifiedUnit(UnitName):
     reason: str
 
 
-class ReleaseCappedUnit(ClassifiedUnit):
+class _ReleaseCappedOptions(TypedDict, total=False):
+    #: Unit-name prefix of the release's qualification-drill stand-ins for this unit
+    #: (`<prefix><12 hex run id>.service`). See release_stand_ins().
+    stand_in: str
+
+
+class ReleaseCappedUnit(ClassifiedUnit, _ReleaseCappedOptions):
     """A unit whose MemoryMax a pinned release owns, not install-resource-limits.sh."""
     memory_max: str
 
@@ -687,6 +693,44 @@ def release_capped_caps(spec: ObservationSpec) -> dict[str, int]:
     return {entry["unit"]: release_cap_bytes(entry) for entry in spec.get("release_capped") or []}
 
 
+_STAND_IN_PREFIX = re.compile(r"[A-Za-z0-9_.-]+-")
+_STAND_IN_RUN = r"[0-9a-f]{12}\.service"
+
+
+def release_stand_ins(spec: ObservationSpec) -> list[tuple[re.Pattern[str], str]]:
+    """(pattern, production unit) for each release-capped unit whose release declares
+    qualification-drill stand-ins.
+
+    WHY (Gen, 2026-12-09 01:20Z). The Gen release's qualification drill stops the
+    four production units and runs a stand-in for each as a transient unit named
+    `ne-qualify-<role>-<run id>.service`, with the production unit's own MemoryMax.
+    Unclassified, every stand-in refused host admission while the drill ran, and the
+    drill's own sends then read that refusal: a drill passed only when its sends beat
+    the 30 s verdict rewrite, and the 01:20Z activation lost that race. A stand-in is
+    admitted only as its production unit's substitute: the same declared cap, exactly,
+    and only while the production unit is stopped, so the one declared reservation is
+    never held twice and the T1-1 aggregate is unchanged.
+    """
+    found: list[tuple[re.Pattern[str], str]] = []
+    for entry in spec.get("release_capped") or []:
+        prefix = cast(object, entry.get("stand_in"))  # YAML: checked, not trusted
+        if prefix is None:
+            continue
+        if not isinstance(prefix, str) or not _STAND_IN_PREFIX.fullmatch(prefix):
+            raise ValueError(f"release-capped: {entry.get('unit')!r} stand_in must be a unit-name prefix ending in '-'")
+        found.append((re.compile(re.escape(prefix) + _STAND_IN_RUN), entry["unit"]))
+    return found
+
+
+def _stand_in_problem(production: Service | None, unit: str) -> str | None:
+    """A stand-in shares its production unit's reservation, so that unit must be stopped."""
+    if production is None:
+        return f"drill stand-in for {unit}, which has no systemd inventory entry"
+    if production.active not in _INACTIVE or production.main_pid:
+        return f"drill stand-in runs while {unit} is {production.active}; one reservation cannot hold both"
+    return None
+
+
 def _release_cap_problem(service: Service, declared: int, live: bool) -> str | None:
     """Name why a release-capped unit's loaded MemoryMax cannot be admitted.
 
@@ -711,6 +755,7 @@ def _release_cap_problem(service: Service, declared: int, live: bool) -> str | N
 def _declared_classes(spec: ObservationSpec) -> dict[str, tuple[str, str | None]]:
     classes: dict[str, tuple[str, str | None]] = {}
     release_capped_caps(spec)  # a malformed cap refuses before anything is measured
+    release_stand_ins(spec)  # and so does a malformed stand-in prefix
     groups = (
         ("application", [(row["unit"], None) for row in spec["services"]]),
         ("batch", [(row["unit"], None) for row in spec.get("timer_jobs") or []]),
@@ -986,6 +1031,7 @@ def reconcile(
     known_paths = set(owners) | inventory.children.keys()
     mandatory = {unit for unit, (category, _) in classes.items() if category in _MANDATORY_CLASSES}
     release_caps = release_capped_caps(spec)
+    stand_ins = release_stand_ins(spec)
     mandatory.update(unit for unit in pauses if unit.endswith(".service"))
     for unit in sorted(mandatory | unique.keys()):
         service = services.get(unit)
@@ -1004,6 +1050,11 @@ def reconcile(
         declared = sorted(declarations)
         paused = sorted(pause_names)
         category, reason = classes[declared[0]] if declared else ("unclassified", None)
+        stand_in_for = None
+        if category == "unclassified":
+            stand_in_for = next((owner for pattern, owner in stand_ins if pattern.fullmatch(unit)), None)
+            if stand_in_for is not None:
+                category, reason = "release-capped", f"qualification-drill stand-in for {stand_in_for}"
         if category == "unclassified" and unit in qualified:
             category = "batch"
         if category == "unclassified" and _in_login_slice(service.group):
@@ -1063,8 +1114,12 @@ def reconcile(
             admission_findings.append(f"{unit}: {reason}")
             if live:
                 findings.append(f"{unit}: {reason}")
-        if category == "release-capped" and declared:
-            problem = _release_cap_problem(service, release_caps[declared[0]], live)
+        if category == "release-capped" and (declared or stand_in_for):
+            capped = declared[0] if declared else stand_in_for
+            assert capped is not None
+            problem = _release_cap_problem(service, release_caps[capped], live)
+            if problem is None and stand_in_for is not None:
+                problem = _stand_in_problem(services.get(stand_in_for), stand_in_for)
             if problem is not None:
                 admission_findings.append(f"{unit}: {problem}")
                 if live:

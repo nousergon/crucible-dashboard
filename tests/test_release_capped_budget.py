@@ -204,3 +204,73 @@ def test_committed_budget_fits_the_resized_box_with_gen():
     total = (sum(budget.parse_bytes(s["memory_max"]) for s in declared["services"])
              + sum(memory.release_capped_caps(declared).values()))
     assert total <= limit
+
+
+# ── Qualification-drill stand-ins (Gen, 2026-12-09 01:20Z) ─────────────────
+ROUTER = "ne-native-router.service"
+STAND_IN = "ne-qualify-router-1fee3f474aff.service"
+
+
+def drill_spec():
+    return {**spec(), "release_capped": [
+        {"unit": ROUTER, "memory_max": "30M", "reason": "pinned release cap", "stand_in": "ne-qualify-router-"}]}
+
+
+def drill(root, *, production_state="inactive", maximum=str(30 * MIB), name=STAND_IN):
+    cgroup(root, f"/{name}")
+    services = {APP: service(APP, "/app.service"),
+                ROUTER: service(ROUTER, state=production_state, maximum=str(30 * MIB)),
+                name: service(name, f"/{name}", maximum=maximum)}
+    if production_state != "inactive":
+        cgroup(root, f"/{ROUTER}")
+        services[ROUTER] = service(ROUTER, f"/{ROUTER}", state=production_state, maximum=str(30 * MIB))
+    snapshot = memory.reconcile(drill_spec(), services, {}, root)
+    return snapshot, budget.admission_findings(drill_spec(), snapshot, 200)
+
+
+def test_a_drill_stand_in_is_admitted_at_its_units_cap_while_the_unit_is_stopped(root):
+    """The 01:20Z refusal: "ne-qualify-...: service has no declared memory classification"
+    mid-drill, so the drill's own sends were refused and Gen's activation with them."""
+    snapshot, findings = drill(root)
+    assert findings == []
+    assert snapshot.rows[STAND_IN].classification == "release-capped"
+    assert snapshot.rows[STAND_IN].working_set_bytes == 20 * MIB
+
+
+def test_a_stand_in_beside_its_running_unit_refuses(root):
+    _, findings = drill(root, production_state="active")
+    assert f"{STAND_IN}: drill stand-in runs while {ROUTER} is active; one reservation cannot hold both" in findings
+
+
+def test_a_stand_in_with_another_cap_refuses(root):
+    _, findings = drill(root, maximum=str(31 * MIB))
+    assert any(f.startswith(f"{STAND_IN}: loaded MemoryMax {31 * MIB} bytes differs") for f in findings)
+
+
+@pytest.mark.parametrize("name", ["ne-qualify-router-xyz.service", "ne-qualify-router-1fee3f474aff0.service",
+                                  "ne-qualify-routerx-1fee3f474aff.service"])
+def test_only_the_declared_stand_in_shape_is_classified(root, name):
+    _, findings = drill(root, name=name)
+    assert f"{name}: service has no declared memory classification" in findings
+
+
+def test_stand_ins_do_not_change_the_t1_1_aggregate():
+    assert memory.release_capped_caps(drill_spec()) == {ROUTER: 30 * MIB}
+
+
+@pytest.mark.parametrize("prefix", ["", "ne-qualify-router", "ne/qualify-", 7])
+def test_malformed_stand_in_prefix_refuses(prefix):
+    declared = {**drill_spec(), "release_capped": [{**drill_spec()["release_capped"][0], "stand_in": prefix}]}
+    with pytest.raises(ValueError):
+        memory._declared_classes(declared)
+
+
+def test_committed_gen_units_declare_their_drill_stand_ins():
+    # nous-ergon-ops scripts/native_router/qualification_drill.py: f"ne-qualify-{SHORT[unit]}-{run_id[:12]}.service"
+    declared = yaml.safe_load(BUDGET.read_text())
+    assert {owner: pattern.pattern for pattern, owner in memory.release_stand_ins(declared)} == {
+        "ne-native-router.service": r"ne\-qualify\-router\-[0-9a-f]{12}\.service",
+        "ne-native-proxy.service": r"ne\-qualify\-proxy\-[0-9a-f]{12}\.service",
+        "ne-native-egress-bridge.service": r"ne\-qualify\-bridge\-[0-9a-f]{12}\.service",
+        "nous-ergon-gen.service": r"ne\-qualify\-gen\-[0-9a-f]{12}\.service",
+    }

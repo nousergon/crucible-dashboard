@@ -1352,19 +1352,33 @@ timer_jobs:
 # templates (native-router, ne-native-proxy, ne-native-egress-bridge,
 # teammates/gen .service.example) set no MemorySwapMax, so none is declared or
 # checked here. Change a cap only with the release that carries it.
+#
+# `stand_in:` names the Gen qualification drill's transient substitute for a unit
+# (`<prefix><12 hex run id>.service`, nous-ergon-ops
+# scripts/native_router/qualification_drill.py SHORT). The drill stops the four
+# units and runs one stand-in each with the same MemoryMax. A stand-in is admitted
+# only at exactly its unit's cap and only while that unit is stopped, so it shares
+# the one reservation and the T1-1 aggregate does not change. Unclassified, the
+# stand-ins refused admission mid-drill and the drill's own sends read that
+# refusal; the 2026-12-09 01:20Z Gen activation was refused for it
+# (alpha-engine-config#14905).
 release_capped:
   - unit: ne-native-router.service
     memory_max: 768M
     reason: Gen native router; MemoryMax set by the pinned Gen release unit file.
+    stand_in: ne-qualify-router-
   - unit: ne-native-proxy.service
     memory_max: 256M
     reason: Gen native subscription egress proxy; MemoryMax set by the pinned Gen release unit file.
+    stand_in: ne-qualify-proxy-
   - unit: ne-native-egress-bridge.service
     memory_max: 32M
     reason: Gen native worker socket bridge; MemoryMax set by the pinned Gen release unit file.
+    stand_in: ne-qualify-bridge-
   - unit: nous-ergon-gen.service
     memory_max: 384M
     reason: Gen standalone Slack teammate; MemoryMax set by the pinned Gen release unit file.
+    stand_in: ne-qualify-gen-
   # Praxis's always-on worker (2026-12-07). Until then praxis-run.service was a one-shot
   # in nebatch.slice; an always-on service may not be a batch member, so its cap moves
   # here. 2G is the MemoryMax its unit already ran under, unchanged: the unit file is
