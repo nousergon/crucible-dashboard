@@ -307,7 +307,7 @@ class TestTheBoundMeasuresTheWorkingSet:
             (REPO_ROOT / "infrastructure" / "systemd" / "resource-limits"
              / "budget.yaml").read_text()
         )
-        ram = int(spec["ram_mb"])
+        ram = 3839  # historical RAM at the time of the 0.60 -> 0.50 derivation
         old_limit = 0.60 * ram              # the bound before the switch
         warm_charge_mb = 1795               # box, 2026-08-16, warm caches
         warm_working_set_mb = 1420          # same reading, anon over budgeted units
