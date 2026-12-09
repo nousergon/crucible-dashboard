@@ -55,8 +55,8 @@
 #   T1-1 (aggregate limits <= RAM), T1-2 (uniform restart semantics),
 #   T1-7 (right-sized instance).
 
-ram_mb: 3839              # t3.medium, as reported by `free -m` total
-reserve_fraction: 0.15    # kernel + page cache headroom => ceiling 3263 MB
+ram_mb: 11116             # the resized box's reported memory (`free -m` total)
+reserve_fraction: 0.15    # kernel + page cache headroom
 
 # THE OVERCOMMIT RATIO IS DELIBERATE, MEASURED, AND BOUNDED
 # ---------------------------------------------------------
