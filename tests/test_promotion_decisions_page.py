@@ -593,6 +593,13 @@ class TestLoadersArePortedIntoTheLiveTree:
         assert not (imported & {"streamlit", "boto3", "pandas", "loaders"}), imported
 
 
+def test_page_identifies_itself_as_historical_v1_with_latest_decision_date():
+    src = _PAGE.read_text()
+    assert "Historical v1 record" in src
+    assert "Most recent decision observed in the cited audit" in src
+    assert '(champion_audit or {}).get("date")' in src
+
+
 def test_page_file_exists_and_parses():
     assert _PAGE.exists()
     ast.parse(_PAGE.read_text())

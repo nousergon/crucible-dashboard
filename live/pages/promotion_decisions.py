@@ -114,6 +114,17 @@ if not leaderboard and zoo_history:
 
 missing = missing_components(champion_audit, leaderboard)
 
+# Historical-record banner: this page is the v1 record, not current v2
+# behavior. The date is the most recent decision in the audit read above.
+_latest_decision = (champion_audit or {}).get("date") or "not recorded"
+st.info(
+    "**Historical v1 record.** This page shows the promotion record of the "
+    "v1 system. It is not a description of how Crucible v2 behaves today. "
+    f"Most recent decision observed in the cited audit: **{_latest_decision}**. "
+    "No performance figure is shown here; scores are each gate's own "
+    "measurement, dated by the cycle they were recorded in."
+)
+
 # ---------------------------------------------------------------------------
 # Awaiting data — names the missing components, never renders as green
 # ---------------------------------------------------------------------------

@@ -120,10 +120,11 @@ const STATUS_STYLE: Record<StatusTone, string> = {
           class="text-sky-400 hover:text-sky-300 transition"
           href={V1_RECORD.href}
           target="_blank"
-          rel="noopener noreferrer">the live dashboard</a
+          rel="noopener noreferrer">/live: the historical v1 promotion record</a
         >
-        still shows the <em>v1</em> promotion record (most recent
-        decision {V1_RECORD.lastDecisionObserved}, observed {V1_RECORD.observed}).
+        is the only public decision record. It describes the <em>v1</em> system,
+        not v2; its most recent decision was {V1_RECORD.lastDecisionObserved}
+        (as observed in its audit on {V1_RECORD.observed}).
       </p>
       <p class="text-[11px] text-zinc-500 mt-2">
         Sources: <a class="hover:text-zinc-300 underline" href={TRADER_SOURCE.href}>{TRADER_SOURCE.label}</a>
