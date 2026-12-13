@@ -290,9 +290,16 @@ services:
 
   - unit: crucible-dash-api.service
     port: 8506
-    memory_high: 300M
-    memory_max: 350M
+    memory_high: 460M
+    memory_max: 650M
     note: >-
+      2026-12-13 (automated, alpha-engine-config-I7291): 300M/350M ->
+      460M/650M. Derived, not estimated: memory.peak 271 MiB measured over
+      121.4 days of unit uptime, memory_max at 2.4x that peak and memory_high
+      at 70% of max. If this number looks wrong, the measurement is the thing
+      to argue with — see check_memory_budget.py's proposal block for why
+      those multiples.
+
       2026-08-12: memory_high 245M -> 300M, memory_max UNCHANGED. Peak had
       reached 244 MiB against the 245M soft cap — one MiB from pinning, which
       would have made every subsequent reading a floor and put this unit on the
@@ -514,9 +521,16 @@ services:
 
   - unit: mnemon.service
     port: 8503
-    memory_high: 175M
-    memory_max: 250M
+    memory_high: 220M
+    memory_max: 310M
     note: >
+      2026-12-13 (automated, alpha-engine-config-I7291): 175M/250M ->
+      220M/310M. Derived, not estimated: memory.peak 131 MiB measured over
+      121.4 days of unit uptime, memory_max at 2.4x that peak and memory_high
+      at 70% of max. If this number looks wrong, the measurement is the thing
+      to argue with — see check_memory_budget.py's proposal block for why
+      those multiples.
+
       Was capped at 150M with MemoryHigh=infinity — 109M observed against a
       150M hard cap and no soft limit at all, i.e. closest to its ceiling of
       any service on the box while having no reclaim window. Raised.
@@ -771,9 +785,16 @@ services:
   - unit: llm-egress-proxy-anthropic.service
     port: 8971
     health_check_path: /__proxy_health__
-    memory_high: 100M
-    memory_max: 130M
+    memory_high: 140M
+    memory_max: 190M
     note: >
+      2026-12-13 (automated, alpha-engine-config-I7291): 100M/130M ->
+      140M/190M. Derived, not estimated: memory.peak 82 MiB measured over 91.6
+      days of unit uptime, memory_max at 2.4x that peak and memory_high at 70%
+      of max. If this number looks wrong, the measurement is the thing to
+      argue with — see check_memory_budget.py's proposal block for why those
+      multiples.
+
       2026-09-12 (automated, alpha-engine-config-I7291): 210M/300M ->
       100M/130M. Derived, not estimated: memory.peak 58 MiB measured over 24.8
       days of unit uptime, memory_max at 2.4x that peak and memory_high at 70%
