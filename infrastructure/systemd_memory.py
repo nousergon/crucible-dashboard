@@ -115,6 +115,7 @@ class _ObservationOptions(TypedDict, total=False):
     observe_only: list[ClassifiedUnit]
     release_capped: list[ReleaseCappedUnit]
     infrastructure_services: list[ClassifiedUnit]
+    short_oneshots: list[ClassifiedUnit]
     timers: list[UnitName]
 
 
@@ -651,6 +652,14 @@ def _unowned_cgroups(
             if group == "/init.scope" and direct == {1} and not children:
                 inventory.permitted_pids[path] = {1}  # the systemd manager itself
                 continue
+            if group == "/user.slice":
+                # The login manager owns processes attached directly to this
+                # slice too. Still traverse children: foreign scopes are gaps.
+                inventory.rows[group] = Observation(
+                    "load", "observed", group, read_working_set(path), None,
+                    "user slice processes counted as measured load",
+                )
+                continue
             if direct:
                 observed = read_working_set(path)
                 reason = "unowned cgroup with processes"
@@ -762,12 +771,13 @@ def _declared_classes(spec: ObservationSpec) -> dict[str, tuple[str, str | None]
         ("release-capped", [(row["unit"], row.get("reason")) for row in spec.get("release_capped") or []]),
         ("observe-only", [(row["unit"], row.get("reason")) for row in spec.get("observe_only") or []]),
         ("infrastructure", [(row["unit"], row.get("reason")) for row in spec.get("infrastructure_services") or []]),
+        ("short-oneshot", [(row["unit"], row.get("reason")) for row in spec.get("short_oneshots") or []]),
     )
     for group, entries in groups:
         for unit, reason in entries:
             if not _valid_unit(unit) or unit in classes:
                 raise ValueError(f"{group}: invalid or duplicate service {unit!r}")
-            if group in {"observe-only", "infrastructure", "release-capped"} and not reason:
+            if group in {"observe-only", "infrastructure", "release-capped", "short-oneshot"} and not reason:
                 raise ValueError(f"{group}: {unit} needs an observation rationale")
             classes[unit] = group, reason
     if not any(category == "application" for category, _ in classes.values()):
@@ -1024,7 +1034,10 @@ def reconcile(
     # safely separates its unbounded siblings from the parent on this kernel.
     outer = {
         child for child in inventory.children.get(root, {})
-        if child in applications or (inventory.permitted_pids.get(child) == set() and child not in bounded)
+        if child in applications or child == root / "user.slice"
+        or (child in owners and any(classes.get(alias, ("", None))[0] == "short-oneshot"
+                                   for alias in unique[owners[child]].names))
+        or (inventory.permitted_pids.get(child) == set() and child not in bounded)
     }
     measure_charge = profile is not None or bool(spec.get("timer_jobs"))
     first = inventory.sample(outer, applications, measure_charge)
@@ -1102,6 +1115,13 @@ def reconcile(
             findings.append(f"{unit}: {service.active} service has no readable ControlGroup")
         consuming = service.active not in _INACTIVE and service.substate not in _NO_PROCESS_SUBSTATES
         live = path is not None or consuming
+        if category == "short-oneshot":
+            if service.kind != "oneshot":
+                findings.append(f"{unit}: declared short one-shot must have Type=oneshot")
+            if unit not in qualified:
+                # Classification makes current usage observable, not a peak
+                # reservation. Admission still needs a verified batch ceiling.
+                admission_findings.append(f"{unit}: short one-shot needs a verified batch reservation for admission")
         installed_application = (
             service.fragment.startswith(_LOCAL_UNITS) or bool(service.triggered_by & declared_timers)
         )
@@ -1166,9 +1186,18 @@ def capture(
     expected = {unit for unit, (category, _) in _declared_classes(spec).items()
                 if category in _MANDATORY_CLASSES}
     expected.update(unit for unit in pauses if unit.endswith(".service"))
-    ports: set[int] = listener_ports() if any(pause.port is not None for pause in pauses.values()) else set()
-    if profile is None:
-        return reconcile(spec, live_services(expected), pauses, root, ports, unit_state=_unit_state)
-    services, probes = _live_services(expected, profile)
-    return reconcile(spec, services, pauses, root, ports, profile=profile,
-                     slices=_live_slices(profile), template_probes=probes, unit_state=_unit_state)
+    # A one-shot may finish or a cgroup may change while we read it. Retry
+    # once with fresh systemd, listener and cgroup inventories; never clear
+    # findings or reuse partial readings to manufacture a complete snapshot.
+    attempts = 0
+    while True:
+        attempts += 1
+        ports: set[int] = listener_ports() if any(pause.port is not None for pause in pauses.values()) else set()
+        if profile is None:
+            snapshot = reconcile(spec, live_services(expected), pauses, root, ports, unit_state=_unit_state)
+        else:
+            services, probes = _live_services(expected, profile)
+            snapshot = reconcile(spec, services, pauses, root, ports, profile=profile,
+                                 slices=_live_slices(profile), template_probes=probes, unit_state=_unit_state)
+        if not snapshot.findings or attempts == 2:
+            return snapshot

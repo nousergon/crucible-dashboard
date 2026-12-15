@@ -1474,6 +1474,14 @@ observe_only:
       so its peaks are recorded and the disposition can be revisited against
       evidence.
 
+# Explicit short one-shots: record their current working sets without claiming
+# a point sample measures a peak. Admission still requires membership in a
+# verified, bounded batch slice; this class supplies no guessed memory limit.
+# Unknown one-shots remain coverage gaps, even while these units are running.
+short_oneshots:
+  - unit: codex-tick.service
+    reason: timer-driven Codex tick; peak reservation belongs to the batch profile
+
 # Exact platform services observed separately from the application budget.
 # A new name in the live inventory needs its own classification and rationale.
 infrastructure_services:

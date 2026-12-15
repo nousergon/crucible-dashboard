@@ -451,3 +451,84 @@ def test_manager_scope_fork_that_settles_is_not_a_refusal(root, monkeypatch):
     monkeypatch.setattr(memory, "_settled_processes", settles)
     snapshot = memory.reconcile(SPEC, {"app.service": service("app.service", "/app.service")}, {}, root)
     assert snapshot.findings == []
+
+
+def test_user_slice_direct_processes_are_measured_without_hiding_foreign_children(root):
+    services = busy_box(root)
+    (root / "user.slice/cgroup.procs").write_text("1234")
+    snapshot = memory.reconcile(SPEC, services, {}, root)
+    assert not snapshot.findings
+    assert snapshot.rows["/user.slice"].classification == "load"
+    assert snapshot.admission_working_set_bytes == 115 * MIB
+    cgroup(root, "/user.slice/foreign.scope")
+    assert memory.reconcile(SPEC, services, {}, root).findings
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_capture_retries_population_race_once_with_fresh_inventory(root, monkeypatch, persistent):
+    cgroup(root, "/system.slice", processes="")
+    app = cgroup(root, "/system.slice/app.service")
+    listings = []
+    real_read = memory.read_working_set
+
+    def listing(expected):
+        listings.append(expected)
+        return {"app.service": service("app.service", "/system.slice/app.service")}
+
+    def race(path):
+        if path == app and (persistent or len(listings) == 1):
+            events = app / "cgroup.events"
+            events.write_text("populated 0\n" if "1" in events.read_text() else "populated 1\n")
+        return real_read(path)
+
+    monkeypatch.setattr(memory, "live_services", listing)
+    monkeypatch.setattr(memory, "read_working_set", race)
+    snapshot = memory.capture(SPEC, {}, root)
+    assert len(listings) == 2
+    assert bool(snapshot.findings) is persistent
+    assert (snapshot.admission_working_set_bytes is None) is persistent
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_capture_retries_unreadable_working_set_without_ignoring_it(root, monkeypatch, persistent):
+    app = cgroup(root, "/app.service")
+    real_read = memory.read_working_set
+    reads = []
+    monkeypatch.setattr(memory, "live_services", lambda expected: {
+        "app.service": service("app.service", "/app.service"),
+    })
+
+    def unreadable(path):
+        reads.append(path)
+        if path == app and (persistent or len(reads) == 1):
+            raise PermissionError("transient read error")
+        return real_read(path)
+
+    monkeypatch.setattr(memory, "read_working_set", unreadable)
+    snapshot = memory.capture(SPEC, {}, root)
+    assert bool(snapshot.findings) is persistent
+
+
+def test_declared_short_oneshot_is_measured_but_does_not_invent_peak_headroom(root):
+    import yaml
+
+    path = Path(__file__).parents[1] / "infrastructure/systemd/resource-limits/budget.yaml"
+    declarations = yaml.safe_load(path.read_text())["short_oneshots"]
+    assert "codex-tick.service" in {row["unit"] for row in declarations}
+    spec = {**SPEC, "short_oneshots": declarations}
+    cgroup(root, "/app.service")
+    cgroup(root, "/codex-tick.service", anon=7, swap=1)
+    services = {
+        "app.service": service("app.service", "/app.service"),
+        "codex-tick.service": service("codex-tick.service", "/codex-tick.service", kind="oneshot"),
+    }
+    snapshot = memory.reconcile(spec, services, {}, root)
+    assert not snapshot.findings
+    assert snapshot.rows["codex-tick.service"].working_set_bytes == 8 * MIB
+    assert snapshot.admission_working_set_bytes == 48 * MIB
+    assert any("batch reservation" in finding for finding in snapshot.admission_findings)
+    services["codex-tick.service"] = replace(services["codex-tick.service"], kind="simple")
+    assert memory.reconcile(spec, services, {}, root).findings
+    cgroup(root, "/unknown.service")
+    services["unknown.service"] = service("unknown.service", "/unknown.service", kind="oneshot")
+    assert any("unknown.service" in f for f in memory.reconcile(spec, services, {}, root).findings)

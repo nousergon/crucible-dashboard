@@ -62,6 +62,8 @@
 # The atomic box-health memory bundle supplies the same reconciler and budget
 # as the admission check. Keep partial observations in the journal and S3
 # with null totals. A partial total would misrepresent the CloudWatch series.
+# The reconciler retries an incomplete capture once with fresh inventories.
+# Remaining coverage gaps still exit 2 after recording the final snapshot.
 # Runs every 5 min via emit-service-memory.timer.
 
 set -uo pipefail
