@@ -427,6 +427,68 @@ class TestPipelineSnapshots:
                 assert RECOVERY_PIPELINE_ROLES <= role_filter
                 assert not (EXERCISE_PIPELINE_ROLES & role_filter)
 
+    def test_pipeline_keys_are_exactly_the_resolver_vocabulary(self):
+        """The loader's ``_PIPELINES`` keys are the ONLY thing that connects
+        a gathered snapshot to a rendered row — ``resolve_pipeline(key, ...)``
+        does ``inp.pipelines.get(key)`` and renders YELLOW "status
+        unavailable — no data" on a miss. A key typo is therefore not a
+        missing row, it is a permanently-yellow row that no amount of
+        healthy Step Function activity can ever clear.
+
+        That shipped: ``_PIPELINES`` was keyed ``"daily"``/``"eod"`` while
+        the resolver reads ``"preopen"``/``"postclose"``, so both rows read
+        YELLOW 24/7 (alert condition f5a95451f72ea97d) and the live snapshot
+        for both state machines was written to keys nothing looked at."""
+        from dataclasses import replace
+
+        from fleet_status import (
+            _PIPELINE_CADENCE,
+            _PIPELINE_FAILED_DOT,
+            _PIPELINE_LABELS,
+            FleetInputs,
+            PipelineSnapshot,
+            _pipeline_expectation,
+            resolve_fleet,
+        )
+
+        import loaders.fleet_status_loader as fsl
+
+        # Exact equality, not a subset: a resolver row with no gatherer is a
+        # permanently-yellow row, and a gatherer with no resolver row is work
+        # spent reading a snapshot nobody renders.
+        assert set(fsl._PIPELINES) == set(_PIPELINE_LABELS)
+        assert set(fsl._PIPELINES) == set(_PIPELINE_CADENCE)
+        assert set(_PIPELINE_FAILED_DOT) <= set(_PIPELINE_LABELS)
+
+        inp = FleetInputs(
+            now=datetime(2026, 7, 7, 15, 0, tzinfo=timezone.utc),
+            is_trading_day=True,
+        )
+        # _PIPELINE_LABELS[key] / _PIPELINE_CADENCE[key] are direct index
+        # lookups in _resolve_pipeline, so a missing entry would KeyError —
+        # the equality asserts above cover that. This one pins the softer
+        # failure: a key _pipeline_expectation doesn't recognise silently
+        # degrades to "never expected", which hides a real miss as an idle
+        # GRAY instead of an overdue YELLOW.
+        for key in fsl._PIPELINES:
+            expected, due = _pipeline_expectation(key, inp)
+            assert due is not None or expected, (
+                f"{key!r} is never expected — _pipeline_expectation has no "
+                f"branch for it, so an overdue run reads as healthy idle"
+            )
+        # The end-to-end symptom: with the loader's real key set wired into
+        # FleetInputs, no pipeline row may render the "unavailable — no data"
+        # fallback that fired 24/7 under the key drift.
+        keys = set(fsl._PIPELINES)
+        for s in resolve_fleet(replace(inp, pipelines={
+            k: PipelineSnapshot(status="NO_EXECUTIONS") for k in keys
+        })):
+            if s.component_id.startswith("pipeline_"):
+                assert "no data" not in s.reason, (
+                    f"{s.component_id} rendered its no-snapshot fallback — "
+                    f"the loader key set and the resolver key set disagree"
+                )
+
     def test_role_passthrough_for_recovery_completion(self, monkeypatch):
         from nousergon_lib.pipeline_status import PipelineRun
 

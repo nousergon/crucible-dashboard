@@ -36,6 +36,7 @@ import subprocess
 import urllib.error
 import urllib.request
 from datetime import date, datetime, time as dtime, timedelta, timezone
+from typing import Any
 
 
 from fleet_status import (
@@ -107,6 +108,13 @@ _PIPELINES: dict[str, tuple[str, frozenset]] = {
         "ne-weekly-freshness-pipeline",
         frozenset({"weekly"}) | RECOVERY_PIPELINE_ROLES,
     ),
+    # Keys MUST match fleet_status._PIPELINE_LABELS / _pipeline_expectation
+    # ("preopen"/"postclose") and the file's own docs — "daily"/"eod" here
+    # silently produced two keys nothing looked up, so the resolver read
+    # .get(key) -> None and pinned BOTH rows to a false YELLOW
+    # "Step Function status unavailable — no data" on every tick, 24/7,
+    # regardless of the real pipeline state. Two of the three trading-day
+    # pipelines the console exists to watch were never read at all.
     "preopen": (
         "ne-preopen-trading-pipeline",
         frozenset({"daily"}) | RECOVERY_PIPELINE_ROLES,
@@ -144,7 +152,7 @@ def _arn_for(sf_name: str) -> str:
     return f"arn:aws:states:{_REGION}:{_ACCOUNT_ID}:stateMachine:{sf_name}"
 
 
-def _parse_iso(raw) -> datetime | None:
+def _parse_iso(raw: Any) -> datetime | None:  # pyright: ignore[reportExplicitAny] -- raw JSON field value from an S3 artifact
     if not raw or not isinstance(raw, str):
         return None
     try:
