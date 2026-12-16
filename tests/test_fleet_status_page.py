@@ -399,9 +399,11 @@ class TestPipelineSnapshots:
         Smoke/shell/backfill roles must NOT be in the filter (Option-D).
 
         The exercise row (config#5489) is the ONE exception: it shares the
-        weekly SF's ARN, so it is keyed by pipeline key here, and its filter
-        is ``{"exercise"}`` alone — a recovery overlay is not an exercise
-        run, and an exercise run never completes the cadence cycle."""
+        weekly SF's ARN, and its filter is ``{"exercise"}`` alone — a
+        recovery overlay is not an exercise run, and an exercise run never
+        completes the cadence cycle. Both facts now live on the row's
+        ``PipelineSpec`` (config#13867), so this asserts against the single
+        declaration rather than a copy of it."""
         from fleet_status import EXERCISE_PIPELINE_ROLES, RECOVERY_PIPELINE_ROLES
 
         import loaders.fleet_status_loader as fsl
@@ -414,15 +416,23 @@ class TestPipelineSnapshots:
 
         monkeypatch.setattr(fsl, "read_pipeline_state_with_fallback", _fake)
         fsl._pipeline_snapshots()
-        by_key = dict(zip(fsl._PIPELINES, (f for _, f in seen_filters)))
+        # ONE home for each fact: the filters checked are each row's spec
+        # ``role_filter``, and those are exactly the filters the loader passed
+        # to its reads — so a spec that stops describing what is actually read
+        # fails here rather than drifting silently (see
+        # TestPipelineFactsHaveOneHome below).
+        assert [frozenset(f) for _, f in seen_filters] == [
+            spec.role_filter for spec in fsl.PIPELINES.values()
+        ]
         # 4 → 5: the post-close reconcile machine (nousergon-data-PR1996).
         assert len(seen_filters) == 5
-        assert "postclose_reconcile" in by_key
-        for key, role_filter in by_key.items():
+        assert "postclose_reconcile" in fsl.PIPELINES
+        for key, spec in fsl.PIPELINES.items():
+            role_filter = spec.role_filter
             assert "smoke" not in role_filter
             assert "shell-run" not in role_filter
             if key == "weekly_exercise":
-                assert role_filter == set(EXERCISE_PIPELINE_ROLES)
+                assert role_filter == EXERCISE_PIPELINE_ROLES
             else:
                 assert RECOVERY_PIPELINE_ROLES <= role_filter
                 assert not (EXERCISE_PIPELINE_ROLES & role_filter)
@@ -498,6 +508,91 @@ class TestUnrecognizedRoleScan:
 
         monkeypatch.setattr(fsl, "list_recent_pipeline_runs_for_arn", _boom)
         assert fsl._unrecognized_roles() == ()
+
+
+class TestPipelineFactsHaveOneHome:
+    """config#13867: each pipeline fact is declared ONCE (the loader's
+    ``PipelineSpec``), and the resolver derives from it.
+
+    The earlier draft kept parallel vocabularies — a key list in the loader,
+    a label map, a cadence map and an expectation/membership branch in the
+    resolver — and tried to hold them together with equality assertions
+    between copies. That detects some drift but leaves the fact itself with
+    four homes, so the assertions become the thing that must be maintained.
+    These tests instead pin the STRUCTURE: the resolver has no vocabulary of
+    its own to drift, and what it renders is literally what the spec says.
+    """
+
+    def test_resolver_keeps_no_parallel_pipeline_vocabulary(self):
+        import fleet_status
+
+        for name in (
+            "_PIPELINE_LABELS", "_PIPELINE_CADENCE", "_PIPELINE_FAILED_DOT"
+        ):
+            assert not hasattr(fleet_status, name), (
+                f"{name} is a second home for a pipeline fact — declare it on "
+                "the loader's PipelineSpec instead"
+            )
+
+    def test_resolver_renders_the_spec_label_and_cadence(self):
+        from fleet_status import FleetInputs, PipelineSnapshot, resolve_pipeline
+
+        import loaders.fleet_status_loader as fsl
+
+        now = datetime(2026, 7, 7, 15, 0, tzinfo=timezone.utc)
+        for key, spec in fsl.PIPELINES.items():
+            idle = resolve_pipeline(key, FleetInputs(
+                now=now, is_trading_day=True,
+                pipelines={key: PipelineSnapshot(
+                    status="SUCCEEDED", verdict="COMPLETE",
+                    started_at=datetime(2026, 7, 7, 11, 0, tzinfo=timezone.utc),
+                    stopped_at=datetime(
+                        2026, 7, 7, 12, 0, tzinfo=timezone.utc))}))
+            assert idle.label == spec.label
+            assert spec.cadence in idle.reason
+
+    def test_failed_dot_comes_from_the_spec(self):
+        from fleet_status import FleetInputs, PipelineSnapshot, resolve_pipeline
+
+        import loaders.fleet_status_loader as fsl
+
+        now = datetime(2026, 7, 7, 15, 0, tzinfo=timezone.utc)
+        for key, spec in fsl.PIPELINES.items():
+            failed = resolve_pipeline(key, FleetInputs(
+                now=now, is_trading_day=True,
+                pipelines={key: PipelineSnapshot(
+                    status="FAILED", verdict="FAILED",
+                    started_at=datetime(
+                        2026, 7, 7, 13, 0, tzinfo=timezone.utc))}))
+            assert failed.dot == spec.failed_dot, (
+                f"{key} FAILED rendered {failed.dot}, spec says "
+                f"{spec.failed_dot}"
+            )
+
+    def test_session_anchoring_is_declared_per_row(self):
+        import loaders.fleet_status_loader as fsl
+
+        anchored = {
+            key for key, spec in fsl.PIPELINES.items() if spec.session_anchored
+        }
+        assert anchored == {"postclose_reconcile", "weekly_exercise"}, (
+            "session anchoring moved off a hard-coded key tuple and onto the "
+            "spec — keep it there"
+        )
+
+    def test_every_row_reads_its_spec_not_a_key_tuple(self):
+        """The strictness rule ships with the row (``role_strict``), so the
+        loader has no separate key set to drift from the declaration."""
+        import loaders.fleet_status_loader as fsl
+
+        assert not hasattr(fsl, "_ROLE_STRICT_KEYS"), (
+            "_ROLE_STRICT_KEYS is a second home for a per-row fact — "
+            "declare it on the PipelineSpec (role_strict)"
+        )
+        strict = {
+            key for key, spec in fsl.PIPELINES.items() if spec.role_strict
+        }
+        assert strict == {"weekly_exercise"}
 
 
 class TestPrevSessionClose:

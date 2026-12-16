@@ -49,8 +49,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime, time as dtime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, cast, Optional, TYPE_CHECKING
 from zoneinfo import ZoneInfo
+
+if TYPE_CHECKING:  # pragma: no cover - typing only (see _pipeline_spec)
+    from loaders.fleet_status_loader import PipelineSpec
 
 from nousergon_lib.pipeline_status.roles import (
     ALL_ROLES,
@@ -154,7 +157,7 @@ CANARY_EXPECTED_FROM_UTC = datetime(2026, 7, 23, tzinfo=timezone.utc)
 # :func:`_is_recovery_execution`'s name check below, not membership here.
 # Vocabulary is the shared nousergon_lib.pipeline_status.roles contract
 # (config#13867); this module keeps its historical names as aliases.
-RECOVERY_PIPELINE_ROLES = RECOVERY_ROLES
+RECOVERY_PIPELINE_ROLES: frozenset[str] = cast("frozenset[str]", RECOVERY_ROLES)
 
 # Execution-name prefix for the Saturday-SF-watch dispatcher's own
 # deterministic fast-path rerun (see NOTE above) — the one recovery overlay
@@ -178,7 +181,7 @@ FAST_PATH_RERUN_NAME_PREFIX = "fast-path-rerun-"
 # cross-reference note so a live exercise run is never invisible. Same
 # posture the sf-watch dispatcher already takes on the repair side
 # (config#5502 caps its dispatch ceiling for exercise runs).
-EXERCISE_PIPELINE_ROLES = EXERCISE_ROLES
+EXERCISE_PIPELINE_ROLES: frozenset[str] = cast("frozenset[str]", EXERCISE_ROLES)
 
 # Every ``pipeline_role`` the fleet's producers are known to mint — the
 # shared ``ALL_ROLES`` (cadence + recovery + exercise + ad-hoc).
@@ -190,7 +193,7 @@ EXERCISE_PIPELINE_ROLES = EXERCISE_ROLES
 # executing (config#5590). The vocabulary now comes from the shared
 # nousergon_lib contract (config#5592 / #13867); this row stays the detector
 # for a producer minting a role outside it.
-KNOWN_PIPELINE_ROLES = ALL_ROLES
+KNOWN_PIPELINE_ROLES: frozenset[str] = cast("frozenset[str]", ALL_ROLES)
 
 
 @dataclass(frozen=True)
@@ -603,34 +606,29 @@ def _pipeline_expectation(key: str, inp: FleetInputs) -> tuple[bool, Optional[da
     return False, None
 
 
-_PIPELINE_LABELS = {
-    "weekly": "Weekly pipeline (ne-weekly-freshness)",
-    "weekly_exercise": "Weekly pipeline — daily EXERCISE run",
-    "preopen": "Pre-open pipeline (ne-preopen-trading)",
-    "postclose": "Post-close pipeline (ne-postclose-trading)",
-    "postclose_reconcile": "Post-close reconcile pipeline (ne-postclose-reconcile)",
-}
+# ── Pipeline facts: ONE home ────────────────────────────────────────────────
+# The label, the human cadence string, and the dot a FAILED cycle earns are
+# declared exactly once, on the loader's ``PipelineSpec`` for each row
+# (``loaders.fleet_status_loader.PIPELINES``), alongside the state machine
+# and role filter that same row reads. Restating any of them here would be a
+# fact with two homes: the page would render a label or cadence the loader no
+# longer backs, and nothing would flag the drift — equality assertions only
+# catch the copies someone remembered to compare. The loader imports this
+# module (for RED/YELLOW, the snapshot dataclass and the shared role
+# vocabulary), so these accessors read through to it lazily rather than
+# importing it at module scope, which would be circular.
 
-# Human-readable cadence, surfaced in the idle reason string so a ⚪ dot
-# reads as "on schedule" rather than "unexplained inactivity".
-_PIPELINE_CADENCE = {
-    "weekly": "runs weekly, Sat 09:00 UTC",
-    "weekly_exercise": "runs every trading day, chained off the post-close reconcile",
-    "preopen": "runs weekdays, 12:45 UTC",
-    "postclose": "runs weekdays, ~market close + 2h",
-    "postclose_reconcile": (
-        "runs weekdays after ne-data-collection-eod finishes; 02:15 UTC backstop"
-    ),
-}
 
-# Dot a FAILED cycle earns, per pipeline. The exercise cadence is a
-# DEBUGGING loop whose whole premise is that the pipeline is currently
-# broken (11 of 60 successful when Brian ruled it in) — pinning the fleet
-# rollup RED every trading day for the expected state would train exactly
-# the alarm-blindness the console exists to avoid. Its failures are YELLOW
-# and named; the Saturday cadence keeps RED, because a failed belief
-# refresh is a real outage.
-_PIPELINE_FAILED_DOT = {"weekly_exercise": YELLOW}
+def _pipeline_spec(key: str) -> "PipelineSpec":
+    """The single :class:`loaders.fleet_status_loader.PipelineSpec` for ``key``.
+
+    Resolved lazily (see above). Raises KeyError for an unknown key exactly
+    as the dict lookup it replaces did — an unregistered row is a bug, not
+    something to render under a guessed label.
+    """
+    from loaders.fleet_status_loader import PIPELINES
+
+    return PIPELINES[key]
 
 
 def _exercise_cross_reference(inp: FleetInputs) -> str:
@@ -681,8 +679,9 @@ def resolve_pipeline(key: str, inp: FleetInputs) -> ComponentStatus:
 
 def _resolve_pipeline(key: str, inp: FleetInputs) -> ComponentStatus:
     cid = f"pipeline_{key}"
-    label = _PIPELINE_LABELS[key]
-    cadence = _PIPELINE_CADENCE[key]
+    spec = _pipeline_spec(key)
+    label = spec.label
+    cadence = spec.cadence
     snap: Optional[PipelineSnapshot] = inp.pipelines.get(key)
 
     if snap is None or snap.status == "UNAVAILABLE":
@@ -706,7 +705,7 @@ def _resolve_pipeline(key: str, inp: FleetInputs) -> ComponentStatus:
         )
 
     expected, due = _pipeline_expectation(key, inp)
-    if key in ("weekly_exercise", "postclose_reconcile"):
+    if spec.session_anchored:
         # Same anchor as the deadline: "did the run for the session that
         # just closed happen", not "did anything happen today (UTC)".
         ran_today = (
@@ -757,7 +756,7 @@ def _resolve_pipeline(key: str, inp: FleetInputs) -> ComponentStatus:
             snap.stopped_at or snap.started_at, deep_link="pipeline-status",
         )
     return ComponentStatus(
-        cid, label, GROUP_PIPELINES, _PIPELINE_FAILED_DOT.get(key, RED),
+        cid, label, GROUP_PIPELINES, spec.failed_dot,
         f"last cycle FAILED ({when})",
         snap.stopped_at or snap.started_at, deep_link="pipeline-status",
     )

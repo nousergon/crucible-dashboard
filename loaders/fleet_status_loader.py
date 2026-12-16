@@ -35,13 +35,17 @@ import os
 import subprocess
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
+from typing import Any
 
 
 from fleet_status import (
     EXERCISE_PIPELINE_ROLES,
     KNOWN_PIPELINE_ROLES,
     RECOVERY_PIPELINE_ROLES,
+    RED,
+    YELLOW,
     FleetInputs,
     GroomSnapshot,
     ModuleHealthRow,
@@ -96,45 +100,111 @@ _LIVE_UNIT_FILE = "/etc/systemd/system/nous-ergon-live.service"
 _REGION = "us-east-1"
 _ACCOUNT_ID = "711398986525"
 #
-# Each entry is (state-machine name, role_filter). The filter is explicit
-# per row rather than derived, because the rows do NOT all want the same
-# rule: a cadence row unions its cadence role with the recovery overlays
-# that can complete its cycle (config#3085), while the exercise row
-# (config#5489) is scoped to ``exercise`` ALONE — a recovery overlay is not
-# an exercise run, and an exercise run never completes the cadence cycle.
-_PIPELINES: dict[str, tuple[str, frozenset]] = {
-    "weekly": (
-        "ne-weekly-freshness-pipeline",
-        frozenset({"weekly"}) | RECOVERY_PIPELINE_ROLES,
-    ),
-    "preopen": (
-        "ne-preopen-trading-pipeline",
-        frozenset({"daily"}) | RECOVERY_PIPELINE_ROLES,
-    ),
-    "postclose": (
-        "ne-postclose-trading-pipeline",
-        frozenset({"eod"}) | RECOVERY_PIPELINE_ROLES,
-    ),
-    # nousergon-data-PR1996 split the post-close run: the collector-dependent
-    # half (readiness wait, EOD reconcile / heal loop, box stop, exercise
-    # launch) is its own machine, started with pipeline_role "eod" when
-    # ne-data-collection-eod reaches a terminal state.
-    "postclose_reconcile": (
-        "ne-postclose-reconcile-pipeline",
-        frozenset({"eod"}) | RECOVERY_PIPELINE_ROLES,
-    ),
-    "weekly_exercise": ("ne-weekly-freshness-pipeline", EXERCISE_PIPELINE_ROLES),
-}
+# ONE DECLARATION PER PIPELINE. Every fact the console knows about a pipeline
+# row lives here and nowhere else: the state machine it reads, the
+# ``pipeline_role`` filter for that read, the label it renders, the human
+# cadence string in its idle reason, and the dot a FAILED cycle earns. The
+# resolver (``fleet_status.py``) derives its tables FROM this declaration
+# rather than keeping parallel copies — a label or cadence restated in a
+# second module is a fact with two homes, and drift between them is silent
+# (the row renders confidently under a stale name, or an idle reason claims a
+# cadence the loader no longer reads). config#13867's rule, applied here.
+#
+# The role filter is explicit per row rather than derived, because the rows
+# do NOT all want the same rule: a cadence row unions its cadence role with
+# the recovery overlays that can complete its cycle (config#3085), while the
+# exercise row (config#5489) is scoped to ``exercise`` ALONE — a recovery
+# overlay is not an exercise run, and an exercise run never completes the
+# cadence cycle.
+#
+# ``failed_dot`` is the dot a FAILED cycle earns, defaulting to RED. The
+# exercise cadence is a DEBUGGING loop whose whole premise is that the
+# pipeline is currently broken (11 of 60 successful when Brian ruled it in) —
+# pinning the fleet rollup RED every trading day for the expected state would
+# train exactly the alarm-blindness the console exists to avoid. Its failures
+# are YELLOW and named; the Saturday cadence keeps RED, because a failed
+# belief refresh is a real outage. Muting a ROW is not muting an ALERT: no
+# alarm, no alert rule, and no notification is touched by this table.
 
-# Rows whose snapshot must come from a LIVE role-matched read or not at all.
-# ``read_pipeline_state_with_fallback`` degrades two ways that are safe for a
-# cadence row and WRONG for the exercise row, because both fall back to a run
-# of a different role on the SAME state machine: LIVE_ROLE_FALLBACK (no
-# role match in the search window ⇒ most-recent overall) and CACHE (the S3
-# last-good cache is keyed by ARN alone, and this SF now has two rows). For
-# these keys a degraded read is reported as unavailable rather than
-# rendered as somebody else's run.
-_ROLE_STRICT_KEYS = frozenset({"weekly_exercise"})
+
+@dataclass(frozen=True)
+class PipelineSpec:
+    """Everything the console declares about one pipeline row (see PIPELINES)."""
+
+    key: str
+    state_machine: str
+    role_filter: frozenset[str]
+    label: str
+    cadence: str
+    failed_dot: str = RED
+    # Anchor a non-RUNNING row's "did it run" test to the last COMPLETED
+    # session's close rather than to the current UTC date. Required for rows
+    # whose start legitimately crosses midnight UTC (the reconcile's 02:15
+    # backstop, and the exercise run chained off its tail).
+    session_anchored: bool = False
+    # Rows whose snapshot must come from a LIVE role-matched read or not at
+    # all. ``read_pipeline_state_with_fallback`` degrades two ways that are
+    # safe for a cadence row and WRONG for a row that shares its state
+    # machine with another row, because both fall back to a run of a
+    # DIFFERENT role on the SAME machine: LIVE_ROLE_FALLBACK (no role match
+    # in the search window ⇒ most-recent overall) and CACHE (the S3
+    # last-good cache is keyed by ARN alone). Declared on the row rather than
+    # in a separate key set, so the rule ships with the row it describes.
+    role_strict: bool = False
+
+
+PIPELINES: dict[str, PipelineSpec] = {
+    spec.key: spec
+    for spec in (
+        PipelineSpec(
+            key="weekly",
+            state_machine="ne-weekly-freshness-pipeline",
+            role_filter=frozenset({"weekly"}) | RECOVERY_PIPELINE_ROLES,
+            label="Weekly pipeline (ne-weekly-freshness)",
+            cadence="runs weekly, Sat 09:00 UTC",
+        ),
+        PipelineSpec(
+            key="preopen",
+            state_machine="ne-preopen-trading-pipeline",
+            role_filter=frozenset({"daily"}) | RECOVERY_PIPELINE_ROLES,
+            label="Pre-open pipeline (ne-preopen-trading)",
+            cadence="runs weekdays, 12:45 UTC",
+        ),
+        PipelineSpec(
+            key="postclose",
+            state_machine="ne-postclose-trading-pipeline",
+            role_filter=frozenset({"eod"}) | RECOVERY_PIPELINE_ROLES,
+            label="Post-close pipeline (ne-postclose-trading)",
+            cadence="runs weekdays, ~market close + 2h",
+        ),
+        # nousergon-data-PR1996 split the post-close run: the
+        # collector-dependent half (readiness wait, EOD reconcile / heal loop,
+        # box stop, exercise launch) is its own machine, started with
+        # pipeline_role "eod" when ne-data-collection-eod reaches a terminal
+        # state.
+        PipelineSpec(
+            key="postclose_reconcile",
+            state_machine="ne-postclose-reconcile-pipeline",
+            role_filter=frozenset({"eod"}) | RECOVERY_PIPELINE_ROLES,
+            label="Post-close reconcile pipeline (ne-postclose-reconcile)",
+            cadence=(
+                "runs weekdays after ne-data-collection-eod finishes; "
+                "02:15 UTC backstop"
+            ),
+            session_anchored=True,
+        ),
+        PipelineSpec(
+            key="weekly_exercise",
+            state_machine="ne-weekly-freshness-pipeline",
+            role_filter=EXERCISE_PIPELINE_ROLES,
+            label="Weekly pipeline — daily EXERCISE run",
+            cadence="runs every trading day, chained off the post-close reconcile",
+            failed_dot=YELLOW,
+            session_anchored=True,
+            role_strict=True,
+        ),
+    )
+}
 
 # How many recent executions per SF to classify for unrecognized roles.
 _ROLE_SCAN_LIMIT = 5
@@ -144,7 +214,7 @@ def _arn_for(sf_name: str) -> str:
     return f"arn:aws:states:{_REGION}:{_ACCOUNT_ID}:stateMachine:{sf_name}"
 
 
-def _parse_iso(raw) -> datetime | None:
+def _parse_iso(raw: Any) -> datetime | None:  # pyright: ignore[reportExplicitAny] -- raw JSON field value from an S3 artifact
     if not raw or not isinstance(raw, str):
         return None
     try:
@@ -265,17 +335,21 @@ def _pipeline_snapshots() -> dict[str, PipelineSnapshot]:
 
     The ``weekly_exercise`` row (config#5489/#5520) shares the weekly SF's
     ARN with the cadence row but filters to ``exercise`` alone, and is
-    strict about degraded reads — see ``_ROLE_STRICT_KEYS``.
+    strict about degraded reads — see ``PipelineSpec.role_strict``.
+
+    Every per-row fact below (state machine, role filter, and whether the
+    read must be live) is read off the row's ``PipelineSpec`` — there is no
+    parallel key list to drift from the declaration.
     """
     snaps: dict[str, PipelineSnapshot] = {}
-    for key, (sf_name, role_filter) in _PIPELINES.items():
+    for key, spec in PIPELINES.items():
         result = read_pipeline_state_with_fallback(
-            _arn_for(sf_name), role_filter=set(role_filter)
+            _arn_for(spec.state_machine), role_filter=set(spec.role_filter)
         )
         if result.outcome == LoadOutcome.NO_EXECUTIONS:
             snaps[key] = PipelineSnapshot(status="NO_EXECUTIONS")
             continue
-        if key in _ROLE_STRICT_KEYS and result.outcome != LoadOutcome.LIVE:
+        if spec.role_strict and result.outcome != LoadOutcome.LIVE:
             # A non-LIVE outcome on a shared ARN means "a run of some OTHER
             # role" — for this row that is indistinguishable from "no
             # exercise run yet", so say so rather than render it.
@@ -365,8 +439,8 @@ def _unrecognized_roles() -> tuple[tuple[str, str, str], ...]:
     """
     found: list[tuple[str, str, str]] = []
     seen_arns: set[str] = set()
-    for _key, (sf_name, _roles) in _PIPELINES.items():
-        arn = _arn_for(sf_name)
+    for _key, spec in PIPELINES.items():
+        arn = _arn_for(spec.state_machine)
         if arn in seen_arns:  # weekly + weekly_exercise share one SF
             continue
         seen_arns.add(arn)
@@ -376,7 +450,8 @@ def _unrecognized_roles() -> tuple[tuple[str, str, str], ...]:
             )
         except Exception as exc:  # noqa: BLE001 — detector must not break page
             logger.warning(
-                "fleet_status role-coverage scan failed for %s: %s", sf_name, exc
+                "fleet_status role-coverage scan failed for %s: %s",
+                spec.state_machine, exc,
             )
             continue
         for summary in summaries:
@@ -385,7 +460,7 @@ def _unrecognized_roles() -> tuple[tuple[str, str, str], ...]:
                 continue
             found.append(
                 (
-                    sf_name,
+                    spec.state_machine,
                     role,
                     summary.start_utc.isoformat() if summary.start_utc else "",
                 )
