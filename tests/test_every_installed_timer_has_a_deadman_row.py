@@ -57,19 +57,71 @@ threshold instead of requiring a second edit here, and each installer repo can
 enforce the key against its OWN unit files - a check each of them CAN run.
 `nous-ergon-ops/tests/test_every_timer_declares_a_deadman.py` is the first.
 
-This test is unchanged and stays: budget.yaml is still the curated surface, it
-still wins a disagreement, and a timer THIS repo installs still takes a row
-here rather than relying on the key.
+The budget.yaml half is unchanged and stays: budget.yaml is still the curated
+surface, it still wins a disagreement, and a timer THIS repo installs still
+takes a row here rather than relying on the key.
+
+ONE DEFINITION OF THE KEY, NOT TWO. The key's name is spelled in exactly one
+place: `DEADMAN_KEY` in `generate-box-manifest.py`, because that is the only
+file that PARSES it. This module IMPORTS that constant rather than re-typing
+the literal, and exercises the generator's real `unit_declared_staleness` over
+real unit files — an equality test between two definitions detects drift after
+it happened and prevents nothing. The tests at the end of this file pin the
+accepted registration path, so this explanation and the code it describes fail
+together.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import re
+import sys
 from pathlib import Path
+from types import ModuleType
 
 REPO = Path(__file__).resolve().parents[1]
 INFRA = REPO / "infrastructure"
 BUDGET = INFRA / "systemd" / "resource-limits" / "budget.yaml"
+MANIFEST_GENERATOR = INFRA / "generate-box-manifest.py"
+
+
+def _manifest_generator() -> ModuleType:
+    """Import `generate-box-manifest.py` as a module.
+
+    Hyphens make the filename un-importable by name, so it is loaded from its
+    path once and cached in `sys.modules` under the same path string. Done in a
+    helper rather than at module scope so a syntax error surfaces inside the
+    tests that need the generator instead of failing collection for the whole
+    file.
+    """
+    key = str(MANIFEST_GENERATOR)
+    cached = sys.modules.get(key)
+    if cached is not None:
+        return cached
+    spec = importlib.util.spec_from_file_location(key, MANIFEST_GENERATOR)
+    assert spec is not None and spec.loader is not None, (
+        f"cannot load a module spec from {MANIFEST_GENERATOR}"
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+#: The `[Unit]` key a timer uses to declare its own dead-man threshold.
+#: IMPORTED, never re-typed: `generate-box-manifest.py` is the only place the
+#: spelling of this key is defined, because it is the only place that PARSES it.
+#: A second literal here would be a second definition, and an equality test
+#: between two definitions detects drift without preventing it.
+#:
+#: Read through a function at each use site, NOT bound at module scope, so the
+#: loader's promise above holds: a broken generator fails the tests that read
+#: it rather than failing collection for the whole file.
+def deadman_key() -> str:
+    """The `[Unit]` dead-man key exactly as `generate-box-manifest.py` spells it."""
+    key: str = _manifest_generator().DEADMAN_KEY
+    return key
+
 
 # `- unit: foo.timer` under the `timers:` block. The service block uses the same
 # key, so the `.timer` suffix is what selects timer rows - and it is also what
@@ -152,6 +204,101 @@ def test_the_notice_string_box_health_emits_still_names_this_file():
     assert "add a timers: row to budget.yaml" in box_health, (
         "box_health.sh no longer emits the dead-man registration notice this "
         "test mirrors. Re-derive the contract before changing either side."
+    )
+
+
+def _write_timer(dir_: Path, name: str, body: str) -> None:
+    (dir_ / name).write_text(body)
+
+
+def test_the_unit_declared_key_accepted_by_the_generator_is_read_back(tmp_path):
+    """The `[Unit]` half of the contract, exercised against the real parser.
+
+    The docstring above states that a foreign repo's timer carries its own
+    threshold as the unit-level key under `[Unit]`, merged into
+    `TIMER_MAX_STALENESS` by `generate-box-manifest.py`. This runs that
+    generator's own `unit_declared_staleness` over real unit files, so what is
+    asserted is the parser that ships rather than a re-implementation of it.
+
+    Deliberately NOT a second definition of the key: the name used below is the
+    generator's constant, read through `deadman_key()`. That is the difference
+    between pinning the accepted registration path and letting an equality test
+    tell us, after the fact, that it stopped being one.
+    """
+    _write_timer(
+        tmp_path,
+        "foreign-owned.timer",
+        "[Unit]\n"
+        "Description=armed by another repo\n"
+        f"{deadman_key()}=45m\n"
+        "\n"
+        "[Timer]\n"
+        "OnCalendar=daily\n",
+    )
+    # A timer with no key at all must stay OUT of the mapping: an absent
+    # declaration is uncovered, and defaulting it to something would report a
+    # missing threshold as covered.
+    _write_timer(
+        tmp_path,
+        "undeclared.timer",
+        "[Unit]\nDescription=no threshold\n\n[Timer]\nOnCalendar=daily\n",
+    )
+
+    found = _manifest_generator().unit_declared_staleness(tmp_path)
+
+    assert found == {"foreign-owned.timer": 45 * 60}, (
+        "generate-box-manifest.py no longer accepts the unit-level dead-man "
+        "key this test's docstring says it does. Re-derive the contract before "
+        "changing either side."
+    )
+
+
+def test_a_malformed_unit_threshold_raises_rather_than_defaulting(tmp_path):
+    """A threshold that silently became a wrong number reports as covered.
+
+    Matches `parse_duration`'s stated contract, which the generator's docstring
+    quotes as the reason a bad key must break the install rather than the 03:00
+    watchdog.
+    """
+    _write_timer(
+        tmp_path,
+        "typo.timer",
+        f"[Unit]\n{deadman_key()}=45minutes\n\n[Timer]\nOnCalendar=daily\n",
+    )
+    try:
+        _manifest_generator().unit_declared_staleness(tmp_path)
+    except ValueError:
+        return
+    raise AssertionError(
+        f"a malformed {deadman_key()}= value was accepted instead of raising; a "
+        "threshold that silently became a wrong number reports as covered"
+    )
+
+
+def test_the_generator_docstring_still_describes_the_key_it_reads():
+    """The explanation has to stay TRUE, or it becomes a dead reference.
+
+    This file's docstring and the generator's both explain the out-of-repo case
+    by naming the unit-level key and the consumer that reads it. When the
+    accepted registration path changes, the prose is the half nobody re-reads —
+    so it is pinned here as text, beside the parser test that would fail in the
+    same commit.
+    """
+    generator_doc = _manifest_generator().__doc__ or ""
+    assert deadman_key() in generator_doc, (
+        "generate-box-manifest.py's docstring no longer names the unit-level "
+        "key it accepts; the explanation is then describing a key the code "
+        "does not read"
+    )
+    assert "box_health.sh" in generator_doc, (
+        "the generator's docstring must still name the consumer that reads the "
+        "merged thresholds"
+    )
+    # The merged value has to LAND somewhere the watchdog reads, or the key is
+    # parsed and discarded.
+    assert "TIMER_MAX_STALENESS" in generator_doc, (
+        "the generator's docstring must still name the variable the merged "
+        "thresholds are rendered into"
     )
 
 
