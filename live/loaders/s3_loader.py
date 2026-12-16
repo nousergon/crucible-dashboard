@@ -12,6 +12,7 @@ import io
 import logging
 import os
 import re
+from typing import TYPE_CHECKING
 
 import boto3
 import pandas as pd
@@ -20,6 +21,11 @@ import yaml
 from loaders.cache import cached
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from botocore.client import (  # pyright: ignore[reportMissingTypeStubs]
+        BaseClient as S3Client,
+    )
 
 # ---------------------------------------------------------------------------
 # Config
@@ -33,9 +39,24 @@ _config_cache: dict | None = None
 
 
 def load_config() -> dict:
+    """Load the live app's ``config.yaml`` once per process.
+
+    ``encoding="utf-8"`` is EXPLICIT, not decoration. ``open()`` without it
+    decodes with the process's locale encoding, which under the live
+    service's environment is ASCII — and this module is not the only thing
+    that reads a file from this checkout. ``live/loaders/cache.py``
+    (the very next import below) loads the console's ``loaders/cache.py``
+    BY FILE PATH, and that file's docstring contains non-ASCII characters.
+    When the service's encoding is not UTF-8, the failure surfaces as a
+    UnicodeDecodeError during module import rather than as bad data, so the
+    error is reported per-module rather than traced back to the locale.
+    Pinning the encoding here makes the read independent of who started the
+    process. (Same class of fix as alpha-engine-config-I7434's
+    producer-side repairs: the condition is the cause, not the symptom.)
+    """
     global _config_cache
     if _config_cache is None:
-        with open(_CONFIG_PATH) as f:
+        with open(_CONFIG_PATH, encoding="utf-8") as f:
             _config_cache = yaml.safe_load(f)
     return _config_cache
 
@@ -53,7 +74,7 @@ def _trades_bucket() -> str:
 # ---------------------------------------------------------------------------
 
 
-def get_s3_client():
+def get_s3_client() -> "S3Client":
     # On Streamlit Cloud, credentials come from st.secrets["aws"]
     # On EC2, boto3 uses the IAM role automatically
     try:

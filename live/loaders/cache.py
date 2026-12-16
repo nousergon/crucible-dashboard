@@ -33,10 +33,21 @@ rather than two that agree today.
 Fails LOUD if the canonical module is missing: a silent fallback to an
 unbounded `st.cache_data` would restore exactly the unbounded footprint #5270
 exists to remove, and it would do it invisibly.
+
+WHY THE LOADER IS A SUBCLASS
+----------------------------
+The canonical source is decoded as UTF-8 EXPLICITLY. The stock
+``SourceFileLoader`` opens it with the process's locale encoding, which is not
+UTF-8 on every host that runs this app, while that module's docstring contains
+non-ASCII characters — so the mismatch raises a ``UnicodeDecodeError`` from
+inside ``exec_module`` during the live app's import graph and the public site
+fails to start. Pinning the decode to the encoding the file is actually written
+in makes the load depend on the file, not on whoever started the process.
 """
 
 from __future__ import annotations
 
+import importlib.machinery
 import importlib.util
 import sys
 from pathlib import Path
@@ -52,12 +63,27 @@ if not _CANONICAL.is_file():
         f"unbounded st.cache_data (alpha-engine-config#5270)."
     )
 
-_SPEC = importlib.util.spec_from_file_location("_console_loaders_cache", _CANONICAL)
+
+class _Utf8SourceFileLoader(importlib.machinery.SourceFileLoader):
+    """``SourceFileLoader`` that decodes the source as UTF-8 regardless of the
+    process locale (see "WHY THE LOADER IS A SUBCLASS" above)."""
+
+    def get_data(self, path: str) -> bytes:
+        return Path(path).read_bytes()
+
+    def get_source(self, fullname: str) -> str:
+        return _CANONICAL.read_text(encoding="utf-8")
+
+
+_LOADER = _Utf8SourceFileLoader("_console_loaders_cache", str(_CANONICAL))
+_SPEC = importlib.util.spec_from_loader("_console_loaders_cache", _LOADER)
+if _SPEC is None:  # pragma: no cover - only if the loader is rejected
+    raise ImportError(f"could not build an import spec for {_CANONICAL}")
 _MODULE = importlib.util.module_from_spec(_SPEC)
 # Registered under its own name so repeated imports across the live app reuse
 # one module object, and so the module is importable from inside itself.
 sys.modules.setdefault("_console_loaders_cache", _MODULE)
-_SPEC.loader.exec_module(_MODULE)
+_LOADER.exec_module(_MODULE)
 
 cached = _MODULE.cached
 DEFAULT_MAX_ENTRIES = _MODULE.DEFAULT_MAX_ENTRIES
