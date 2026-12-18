@@ -127,6 +127,23 @@ done < <(getent passwd | cache_users)
 
 dnf clean all >/dev/null 2>&1 && log "dnf cache cleaned" || log "dnf clean failed"
 
+# Container images whose producer marked them disposable (2026-12-18: the root disk
+# reached 98% with 263 unused images, 12 GB, mostly per-run CI test images, and
+# nothing removed them). Only images labelled DISPOSABLE_IMAGE_LABEL are eligible,
+# so an image a service starts with Pull=never, or keeps for rollback, is never
+# touched; podman also keeps any image a container uses. Root's store only: the
+# producers of disposable images build as root.
+DISPOSABLE_IMAGE_LABEL=nousergon.disposable=true
+hygiene_failed=0
+if command -v podman >/dev/null 2>&1; then
+    if _out=$(podman image prune -a -f --filter "label=$DISPOSABLE_IMAGE_LABEL" --filter until=24h 2>&1); then
+        log "disposable container images pruned: $(printf '%s' "$_out" | grep -c .)"
+    else
+        log "FAIL disposable image prune: ${_out//$'\n'/ }"
+        hygiene_failed=1
+    fi
+fi
+
 # Vacuum to the box's OWN effective journald config, never a hardcoded cap —
 # see the top-of-file note (alpha-engine-config-I10612).
 _effective_journald_conf=$(systemd-analyze cat-config systemd/journald.conf 2>/dev/null)
@@ -146,3 +163,4 @@ fi
 
 after_kb=$(df --output=avail / | tail -1 | tr -dc '0-9')
 log "reclaimed $(( (after_kb - before_kb) / 1024 ))MB; available now $((after_kb / 1024))MB"
+exit "$hygiene_failed"
