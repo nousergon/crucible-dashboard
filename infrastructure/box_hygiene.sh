@@ -127,6 +127,20 @@ done < <(getent passwd | cache_users)
 
 dnf clean all >/dev/null 2>&1 && log "dnf cache cleaned" || log "dnf clean failed"
 
+# Container images no container uses (2026-12-18: the root disk reached 98% with
+# 263 unused images, 12 GB, mostly per-run CI test images; nothing removed them).
+# `podman image prune -a` never removes an image a container (running or
+# stopped) uses; images older than a day are rebuilt or pulled again on demand.
+if command -v podman >/dev/null 2>&1; then
+    _pruned=$(podman image prune -a -f --filter until=24h 2>/dev/null | wc -l)
+    log "unused container images pruned (root): ${_pruned}"
+    while IFS=$'\t' read -r _user _home; do
+        [ -n "$_user" ] && [ "$_user" != root ] || continue
+        _pruned=$(runuser -u "$_user" -- podman image prune -a -f --filter until=24h 2>/dev/null | wc -l)
+        log "unused container images pruned ($_user): ${_pruned}"
+    done < <(getent passwd | cache_users)
+fi
+
 # Vacuum to the box's OWN effective journald config, never a hardcoded cap —
 # see the top-of-file note (alpha-engine-config-I10612).
 _effective_journald_conf=$(systemd-analyze cat-config systemd/journald.conf 2>/dev/null)
