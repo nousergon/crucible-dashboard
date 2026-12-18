@@ -379,11 +379,15 @@ section_start() {
     printf -v "_SECTION_T0_${1}" '%s' "$_SECTION_NOW"
 }
 section_end() {
-    local name="$1" var="_SECTION_T0_${1}" ms
+    local name="$1" timing_file="${2:-}" var="_SECTION_T0_${1}" ms
     [ -n "${!var:-}" ] || return 0
     _section_now_us
     ms=$(( (_SECTION_NOW - ${!var}) / 1000 ))
-    SECTION_TIMINGS="${SECTION_TIMINGS}${name}=${ms} "
+    if [ -n "$timing_file" ]; then
+        printf '%s=%s\n' "$name" "$ms" >> "$timing_file"
+    else
+        SECTION_TIMINGS="${SECTION_TIMINGS}${name}=${ms} "
+    fi
 }
 
 # ── batched unit properties (alpha-engine-config-I15519) ───────────────────
@@ -1698,7 +1702,9 @@ classify_throttle_delta() {
     # closed would join that list.
     if [ -n "$stall" ] && awk -v v="$stall" -v m="$CGROUP_STALL_MIN" \
             'BEGIN{exit !(v+0 < m+0)}' 2>/dev/null; then
-        # The headroom envelope already records this observation.
+        # The snapshot captures stderr for the run record.
+        printf 'box_health: %s throttle detail: %sx MemoryHigh since last check, some avg60=%s%% — below CGROUP_STALL_MIN=%s, not reported\n' \
+            "$name" "$delta" "$stall" "$CGROUP_STALL_MIN" >&2
         return
     fi
 
@@ -2925,6 +2931,7 @@ snapshot_problems() {
     # first reboot in 53 days — alpha-engine-config-I4790).
     # Alert-only, never auto-enable — a deliberately-disabled unit (e.g.
     # a service being decommissioned) must not be silently re-enabled.
+    section_start services
     workload_pause_unit_problems
     local s
     for s in "${SERVICES[@]}"; do
@@ -2994,6 +3001,8 @@ snapshot_problems() {
     # (1.7x)"). Emitting them verbatim would produce a problem that can never
     # confirm and therefore never alerts -- a guard that looks wired and is not,
     # which is the same defect this block exists to correct.
+    section_end services "${sample_timings:-}"
+    section_start budget_installed
     if [ -r "$BUDGET_CHECK" ]; then
         local budget_out budget_rc
         budget_out=$(flock -s "$MEMORY_BUNDLE_ROOT/.lock" "$VENV_PY" "$BUDGET_CHECK" --installed --quiet 2>&1)
@@ -3040,6 +3049,7 @@ snapshot_problems() {
     # Manifest presence. Reported as a problem in its own right: running on the
     # fallback list means coverage is frozen at whatever was hardcoded here,
     # which is the drift this mechanism exists to end.
+    section_end budget_installed "${sample_timings:-}"
     if [ "${MANIFEST_OK:-0}" -ne 1 ]; then
         echo "watchdog: service manifest missing ($MANIFEST) — using stale fallback list"
     fi
@@ -3102,6 +3112,7 @@ snapshot_problems() {
         staleness_ok=0
         [ "${MANIFEST_OK:-0}" -eq 1 ] && echo "watchdog: timer dead-man thresholds absent from manifest — re-run install-box-health.sh"
     fi
+    section_start timers
     # Enumerated and enablement-filtered once per run (timer_enablement_scan).
     timer_units=""
     [ "${TIMER_UNITS_LISTED:-0}" -eq 1 ] && timer_units="${ENABLED_TIMER_UNITS:-}"
@@ -3283,6 +3294,8 @@ snapshot_problems() {
             "$driver"
     done
 
+    section_end timers "${sample_timings:-}"
+    section_start failed_units
     # ── failed-unit backstop (a failed unit NO enumeration in this file reaches) ──
     #
     # THE DEFECT THIS CLOSES, and it is the worst class this file can carry:
@@ -3357,6 +3370,8 @@ snapshot_problems() {
         done <<< "$failed_units"
     fi
 
+    section_end failed_units "${sample_timings:-}"
+    section_start memory_pressure_and_state
     # ── per-service cgroup memory pressure (alpha-engine-config-I4512) ─────
     # The 2026-07-27 failure: two services (litellm-proxy, llm-egress-proxy)
     # were pinned at their MemoryHigh ceiling with memory.pressure ~60% and
@@ -3482,6 +3497,8 @@ snapshot_problems() {
         fi
     fi
 
+    section_end memory_pressure_and_state "${sample_timings:-}"
+    section_start ports_and_http
     # listening ports (mnemon/bun has no systemd unit here, so port is the probe).
     if [ -z "$SS_BIN" ]; then
         # Fail loud: a missing probe tool is a watchdog malfunction, NOT a port
@@ -3489,6 +3506,7 @@ snapshot_problems() {
         # masquerading as a fake all-ports-down alert (no-silent-fails). Persists
         # across samples, so it confirms and pages.
         echo "watchdog: ss probe unavailable (ss not found in /usr/sbin /sbin /usr/bin /bin)"
+        section_end ports_and_http "${sample_timings:-}"
         return
     fi
     # Match ANY bind address: Streamlit binds 127.0.0.1:850x, but mnemon (bun)
@@ -3500,6 +3518,7 @@ snapshot_problems() {
         # A transient empty read drops out on the next sample; a persistent one
         # confirms and pages.
         echo "watchdog: ss probe returned no output (cannot verify ports)"
+        section_end ports_and_http "${sample_timings:-}"
         return
     fi
     workload_port_problems "$listening"
@@ -3507,8 +3526,56 @@ snapshot_problems() {
     http_liveness_problems
     check_alert_drain_liveness
     check_morning_signal_sync_drift
+    section_end ports_and_http "${sample_timings:-}"
     install_start_dependency_problems
 }
+
+log_run() {
+    local rc="$1" detail="$2" timing timings="$SECTION_TIMINGS"
+    local -a timer_words=()
+    read -r -a timer_words <<< "$ENABLED_TIMER_UNITS"
+    if [ -n "${sample_timings:-}" ]; then
+        while IFS= read -r timing; do
+            timings+="${timing} "
+        done < "$sample_timings"
+    fi
+    # %q keeps diagnostic line breaks out of the journal. The observed
+    # findings themselves are published to the console or alert channel.
+    printf 'box_health: run_id=%s outcome=%s exit=%s services_checked=%s timers_checked=%s samples=%s%s timings_ms=%q sample_detail=%q\n' \
+        "${INVOCATION_ID:-$(date +%s)-$$}" "$RUN_OUTCOME" "$rc" "${#SERVICES[@]}" \
+        "${#timer_words[@]}" "$attempt" "$RUN_GAUGES" "${timings% }" "$detail" >&2
+}
+
+# Re-baseline the throttle counters on the way out — once per RUN, after every
+# confirmation sample has read the OLD baseline. An EXIT trap rather than a
+# call at the bottom because the all-healthy path `exit 0`s early; without the
+# trap the baseline would only advance on runs that found a problem, so a
+# healthy box would accumulate an ever-growing delta and eventually page for no
+# reason.
+RUN_OUTCOME=error
+attempt=1
+sample_diagnostics=""
+sample_timings=""
+record_run() {
+    local rc=$? detail=""
+    if [ -n "$sample_diagnostics" ]; then
+        detail=$(head -c 1024 "$sample_diagnostics")
+    fi
+    log_run "$rc" "$detail"
+    [ -z "$sample_diagnostics" ] || rm -f -- "$sample_diagnostics"
+    [ -z "$sample_timings" ] || rm -f -- "$sample_timings"
+    # An incomplete sample must leave the last observed counters available.
+    if [ "$RUN_OUTCOME" != killed ]; then
+        throttle_baseline_write
+    fi
+}
+
+trap record_run EXIT
+trap 'RUN_OUTCOME=killed; exit 143' TERM INT
+sample_diagnostics=$(mktemp) || sample_diagnostics=""
+# The snapshot runs in a command-substitution subshell. Keep each finished
+# section in a file shared with the parent, even when the sample is killed.
+sample_timings=$(mktemp) || sample_timings=""
 
 # Gauges flow on every tick regardless of health outcome (see emit_metrics).
 section_start emit_metrics
@@ -3582,40 +3649,6 @@ if [ -r "$BUDGET_CHECK" ]; then
     unset emit_check_rc
 fi
 section_end headroom_publish
-
-log_run() {
-    local rc="$1" detail="$2"
-    local -a timer_words=()
-    read -r -a timer_words <<< "$ENABLED_TIMER_UNITS"
-    # %q keeps diagnostic line breaks out of the journal. The observed
-    # findings themselves are published to the console or alert channel.
-    printf 'box_health: run_id=%s outcome=%s exit=%s services_checked=%s timers_checked=%s samples=%s%s timings_ms=%q sample_detail=%q\n' \
-        "${INVOCATION_ID:-$(date +%s)-$$}" "$RUN_OUTCOME" "$rc" "${#SERVICES[@]}" \
-        "${#timer_words[@]}" "$attempt" "$RUN_GAUGES" "${SECTION_TIMINGS% }" "$detail" >&2
-}
-
-# Re-baseline the throttle counters on the way out — once per RUN, after every
-# confirmation sample has read the OLD baseline. An EXIT trap rather than a
-# call at the bottom because the all-healthy path `exit 0`s early; without the
-# trap the baseline would only advance on runs that found a problem, so a
-# healthy box would accumulate an ever-growing delta and eventually page for no
-# reason.
-RUN_OUTCOME=error
-attempt=1
-sample_diagnostics=$(mktemp) || sample_diagnostics=""
-record_run() {
-    local rc=$? detail=""
-    throttle_baseline_write
-    if [ -n "$sample_diagnostics" ]; then
-        if [ "$RUN_OUTCOME" != ok ]; then
-            detail=$(head -c 1024 "$sample_diagnostics")
-        fi
-        rm -f -- "$sample_diagnostics"
-    fi
-    log_run "$rc" "$detail"
-}
-
-trap record_run EXIT
 
 # Confirm-on-retry: keep only problems present in EVERY sample. The common
 # all-healthy path takes a single sample and exits without added latency.
