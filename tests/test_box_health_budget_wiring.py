@@ -184,7 +184,8 @@ def test_headroom_publish_runs_before_the_baseline_is_rewritten():
     report "nothing throttling" on the tick that throttled 1020 times.
     """
     emit_at = BOX_HEALTH.index("--emit-check")
-    trap_at = BOX_HEALTH.index("trap throttle_baseline_write EXIT")
+    trap_at = BOX_HEALTH.index("trap record_run EXIT")
+    assert "throttle_baseline_write" in BOX_HEALTH.split("record_run() {", 1)[1].split("\n}", 1)[0]
     assert emit_at < trap_at, (
         "the headroom publish must run before the EXIT trap that re-baselines "
         "the throttle counters"

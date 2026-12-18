@@ -355,37 +355,15 @@ emit_metrics() {
         2>&1 | head -1 | sed 's/^/box_health: metric publish failed: /' >&2 || true
 }
 
-# journal_gauge NAME VALUE — record a gauge in the journal ONLY.
-#
-# alpha-engine-config-I11792 M1 (Brian "Full plan" ruling 2026-10-09). Five
-# AlphaEngine/Box gauges — mem_available_mb, health_problems,
-# health_clears_unpublished, timers_with_install_start_dependency and
-# timers_without_deadman — were always-on CloudWatch custom metrics at
-# $0.30/month each that NO alarm read. Each keeps its exact contract here —
-# published on the same paths, zero included, withheld under the same
-# conditions — on the journal (`journalctl -u box-health.service | grep
-# 'box_health: gauge '`), which costs nothing. The ALARMED box series
-# (disk_used_percent, health_problems_unalerted) are unchanged. To put one
-# back on CloudWatch, alarm it in nous-ergon-ops in the same change.
-# stderr, not stdout: some callers run inside command substitution.
+# These gauges have no CloudWatch readers. Keep their values together in
+# the run record, including zero and omission when a probe could not run.
+RUN_GAUGES=""
 journal_gauge() {
-    echo "box_health: gauge ${1}=${2:-0}" >&2
+    RUN_GAUGES+=" $1=${2:-0}"
 }
 
-# ── per-section wall time (alpha-engine-config-I15519) ─────────────────────
-#
-# From 2026-12-04 16:03Z every run hit TimeoutStartSec=120 and was killed
-# before it published anything, so the journal said only "timeout" and never
-# WHERE the two minutes went. section_start NAME / section_end NAME record each
-# section's wall time as it ENDS, as a `section_ms_<name>` gauge plus one
-# cumulative `box_health: section timings (ms):` line, so a run that is killed
-# part-way still leaves the timings of every section it finished, and the last
-# line names the section it died in by omission. Sections inside
-# snapshot_problems run in its command-substitution subshell; their gauges
-# reach the journal all the same (stderr), once per confirmation sample.
-#
-# Milliseconds, integer: EPOCHREALTIME (bash 5) without a fork, `date` where
-# it is absent.
+# Record section timings in the run record. Milliseconds, integer:
+# EPOCHREALTIME (bash 5) without a fork, date where it is absent.
 SECTION_TIMINGS=""
 _SECTION_NOW=0
 _section_now_us() {
@@ -405,9 +383,7 @@ section_end() {
     [ -n "${!var:-}" ] || return 0
     _section_now_us
     ms=$(( (_SECTION_NOW - ${!var}) / 1000 ))
-    journal_gauge "section_ms_${name}" "$ms"
     SECTION_TIMINGS="${SECTION_TIMINGS}${name}=${ms} "
-    echo "box_health: section timings (ms): ${SECTION_TIMINGS% }" >&2
 }
 
 # ── batched unit properties (alpha-engine-config-I15519) ───────────────────
@@ -1722,11 +1698,7 @@ classify_throttle_delta() {
     # closed would join that list.
     if [ -n "$stall" ] && awk -v v="$stall" -v m="$CGROUP_STALL_MIN" \
             'BEGIN{exit !(v+0 < m+0)}' 2>/dev/null; then
-        # Reclaim with no measurable cost. The journal keeps the numbers so the
-        # gate's own decision is reconstructible from the box alone; the console
-        # headroom row keeps the standing budget finding.
-        printf 'box_health: %s throttle detail: %sx MemoryHigh since last check, some avg60=%s%% — below CGROUP_STALL_MIN=%s, not reported\n' \
-            "$name" "$delta" "$stall" "$CGROUP_STALL_MIN" >&2
+        # The headroom envelope already records this observation.
         return
     fi
 
@@ -2773,8 +2745,6 @@ check_alert_drain_liveness() {
         # operator reads them anyway.
         local sched_state
         sched_state=$(alert_drain_declared_state)
-        printf 'box_health: alert-drain last completed %sh ago (bound %sh, schedules %s): %s\n' \
-               "$age_h" "$ALERT_DRAIN_MAX_STALENESS_H" "$sched_state" "$key" >&2
         # "scheduled-off or hung" is TWO answers and this used to page for
         # both. Brian ruling 2026-08-26 (alpha-engine-config-I8679): "i don't
         # want to be paged with box health at all if there is no issue." A
@@ -2955,7 +2925,6 @@ snapshot_problems() {
     # first reboot in 53 days — alpha-engine-config-I4790).
     # Alert-only, never auto-enable — a deliberately-disabled unit (e.g.
     # a service being decommissioned) must not be silently re-enabled.
-    section_start services
     workload_pause_unit_problems
     local s
     for s in "${SERVICES[@]}"; do
@@ -3025,8 +2994,6 @@ snapshot_problems() {
     # (1.7x)"). Emitting them verbatim would produce a problem that can never
     # confirm and therefore never alerts -- a guard that looks wired and is not,
     # which is the same defect this block exists to correct.
-    section_end services
-    section_start budget_installed
     if [ -r "$BUDGET_CHECK" ]; then
         local budget_out budget_rc
         budget_out=$(flock -s "$MEMORY_BUNDLE_ROOT/.lock" "$VENV_PY" "$BUDGET_CHECK" --installed --quiet 2>&1)
@@ -3073,7 +3040,6 @@ snapshot_problems() {
     # Manifest presence. Reported as a problem in its own right: running on the
     # fallback list means coverage is frozen at whatever was hardcoded here,
     # which is the drift this mechanism exists to end.
-    section_end budget_installed
     if [ "${MANIFEST_OK:-0}" -ne 1 ]; then
         echo "watchdog: service manifest missing ($MANIFEST) — using stale fallback list"
     fi
@@ -3136,7 +3102,6 @@ snapshot_problems() {
         staleness_ok=0
         [ "${MANIFEST_OK:-0}" -eq 1 ] && echo "watchdog: timer dead-man thresholds absent from manifest — re-run install-box-health.sh"
     fi
-    section_start timers
     # Enumerated and enablement-filtered once per run (timer_enablement_scan).
     timer_units=""
     [ "${TIMER_UNITS_LISTED:-0}" -eq 1 ] && timer_units="${ENABLED_TIMER_UNITS:-}"
@@ -3312,16 +3277,12 @@ snapshot_problems() {
                 driver=$(timer_failure_driver "$result" "$exec_status" "$journal_tail")
             fi
         fi
-        printf 'box_health: timer driver: unit=%s service=%s result=%s status=%s driver=%s\n' \
-               "$t" "${svc:-none}" "${result:-unknown}" "${exec_status:-na}" "$driver" >&2
 
         classify_timer_staleness "$t" "$now_epoch" "$last_epoch" "$budget" "$result" \
             "$inactive_exit_raw" "$next_real" "$svc_active" "$(alerted_timer_finding "$t")" \
             "$driver"
     done
-    section_end timers
 
-    section_start failed_units
     # ── failed-unit backstop (a failed unit NO enumeration in this file reaches) ──
     #
     # THE DEFECT THIS CLOSES, and it is the worst class this file can carry:
@@ -3389,8 +3350,6 @@ snapshot_problems() {
                 fi
                 fu_driver=$(timer_failure_driver "${fu_result:-unknown}" "$fu_status" "$fu_journal")
             fi
-            printf 'box_health: failed-unit backstop: unit=%s result=%s status=%s driver=%s\n' \
-                   "$fu" "${fu_result:-unknown}" "${fu_status:-na}" "$fu_driver" >&2
             # Same shape as `timer job failing:` on purpose — driver first, then
             # the failing run's own timestamp — so both route through the same
             # episode-keyed publish below and read identically in the channel.
@@ -3398,8 +3357,6 @@ snapshot_problems() {
         done <<< "$failed_units"
     fi
 
-    section_end failed_units
-    section_start memory_pressure_and_state
     # ── per-service cgroup memory pressure (alpha-engine-config-I4512) ─────
     # The 2026-07-27 failure: two services (litellm-proxy, llm-egress-proxy)
     # were pinned at their MemoryHigh ceiling with memory.pressure ~60% and
@@ -3525,8 +3482,6 @@ snapshot_problems() {
         fi
     fi
 
-    section_end memory_pressure_and_state
-    section_start ports_and_http
     # listening ports (mnemon/bun has no systemd unit here, so port is the probe).
     if [ -z "$SS_BIN" ]; then
         # Fail loud: a missing probe tool is a watchdog malfunction, NOT a port
@@ -3552,7 +3507,6 @@ snapshot_problems() {
     http_liveness_problems
     check_alert_drain_liveness
     check_morning_signal_sync_drift
-    section_end ports_and_http
     install_start_dependency_problems
 }
 
@@ -3629,18 +3583,44 @@ if [ -r "$BUDGET_CHECK" ]; then
 fi
 section_end headroom_publish
 
+log_run() {
+    local rc="$1" detail="$2"
+    local -a timer_words=()
+    read -r -a timer_words <<< "$ENABLED_TIMER_UNITS"
+    # %q keeps diagnostic line breaks out of the journal. The observed
+    # findings themselves are published to the console or alert channel.
+    printf 'box_health: run_id=%s outcome=%s exit=%s services_checked=%s timers_checked=%s samples=%s%s timings_ms=%q sample_detail=%q\n' \
+        "${INVOCATION_ID:-$(date +%s)-$$}" "$RUN_OUTCOME" "$rc" "${#SERVICES[@]}" \
+        "${#timer_words[@]}" "$attempt" "$RUN_GAUGES" "${SECTION_TIMINGS% }" "$detail" >&2
+}
+
 # Re-baseline the throttle counters on the way out — once per RUN, after every
 # confirmation sample has read the OLD baseline. An EXIT trap rather than a
 # call at the bottom because the all-healthy path `exit 0`s early; without the
 # trap the baseline would only advance on runs that found a problem, so a
 # healthy box would accumulate an ever-growing delta and eventually page for no
 # reason.
-trap throttle_baseline_write EXIT
+RUN_OUTCOME=error
+attempt=1
+sample_diagnostics=$(mktemp) || sample_diagnostics=""
+record_run() {
+    local rc=$? detail=""
+    throttle_baseline_write
+    if [ -n "$sample_diagnostics" ]; then
+        if [ "$RUN_OUTCOME" != ok ]; then
+            detail=$(head -c 1024 "$sample_diagnostics")
+        fi
+        rm -f -- "$sample_diagnostics"
+    fi
+    log_run "$rc" "$detail"
+}
+
+trap record_run EXIT
 
 # Confirm-on-retry: keep only problems present in EVERY sample. The common
 # all-healthy path takes a single sample and exits without added latency.
 section_start sample_1
-confirmed=$(snapshot_problems)
+confirmed=$(snapshot_problems 2>"${sample_diagnostics:-/dev/null}")
 section_end sample_1
 if [ -z "$confirmed" ]; then
     publish_verdict 0
@@ -3649,13 +3629,13 @@ if [ -z "$confirmed" ]; then
     # the clean-tick recovery path and the most common one there is
     # (alpha-engine-config-I8105).
     finalize_alert_lifecycle ""
+    RUN_OUTCOME=ok
     exit 0
 fi
-attempt=1
 while [ "$attempt" -lt "$RETRY_ATTEMPTS" ] && [ -n "$confirmed" ]; do
     sleep "$RETRY_DELAY"
     section_start "sample_$((attempt + 1))"
-    next=$(snapshot_problems)
+    next=$(snapshot_problems 2>"${sample_diagnostics:-/dev/null}")
     section_end "sample_$((attempt + 1))"
     # Intersection: problems present in BOTH the running set and this fresh
     # sample, matched on IDENTITY and carrying the fresher line — see
@@ -3670,12 +3650,9 @@ if [ -z "$confirmed" ]; then
     publish_verdict 0
     publish_unalerted 0
     finalize_alert_lifecycle ""
+    RUN_OUTCOME=ok
     exit 0
 fi
-
-# Log the confirmed set so a firing is diagnosable from the journal directly
-# (no S3 dedup-marker archaeology needed).
-printf 'box_health: confirmed problems after %d samples:\n%s\n' "$attempt" "$confirmed" >&2
 
 # ── Severity split — THREE tiers ────────────────────────────────────────
 #
@@ -3859,6 +3836,11 @@ notices="${notices%$'\n'}"
 # track bookkeeping. Neither lower tier is dropped from view: each has its own
 # delivery below, and every tier reaches the Overseer bus via krepis.alerts.
 publish_verdict "$(printf '%s' "$criticals" | grep -c . || true)"
+while IFS= read -r problem; do
+    if [ -n "$problem" ]; then
+        printf 'box_health: finding=%s\n' "$problem" >&2
+    fi
+done <<< "$criticals"$'\n'"$warnings"
 
 # Coverage as a NUMBER, not N lines of prose (config#6657 deliverable 3): how
 # many installed timers currently lack a `timers:` dead-man row. The per-timer
@@ -4269,3 +4251,4 @@ finalize_alert_lifecycle "$(printf '%s\n%s' "$notices" "$warnings" | grep -v '^$
 # attempted yet, which is the shape publish_verdict has and the reason this is
 # a separate series rather than a second argument to it.
 publish_unalerted "$UNALERTED_CRITICALS"
+RUN_OUTCOME=attention
