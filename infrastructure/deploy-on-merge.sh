@@ -305,8 +305,25 @@ MEMORY_PY="$REPO_DIR/.venv/bin/python"
 if ! "$MEMORY_PY" -c 'import yaml' >>"$LOG" 2>&1; then
     MEMORY_PY=python3
 fi
-"$MEMORY_PY" "$REPO_DIR/infrastructure/check_memory_budget.py" --maintain-active "${DEPLOY_APPLICATIONS[@]}" >>"$LOG" 2>&1 \
-    || fail "dashboard application maintenance would activate an unadmitted workload"
+# An active unit restarts as maintenance at its installed caps. Any other unit
+# would be activated by the restart below, so it must pass the same live
+# capacity admission the resource-limit installer runs (first activation).
+gate_applications() {
+    local unit active=() inactive=()
+    for unit in "$@"; do
+        if systemctl is-active --quiet "$unit"; then active+=("$unit"); else inactive+=("$unit"); fi
+    done
+    if [ ${#active[@]} -gt 0 ]; then
+        "$MEMORY_PY" "$REPO_DIR/infrastructure/check_memory_budget.py" --maintain-active "${active[@]}" >>"$LOG" 2>&1 \
+            || fail "dashboard application maintenance would activate an unadmitted workload"
+    fi
+    if [ ${#inactive[@]} -gt 0 ]; then
+        log "first activation of ${inactive[*]}: running capacity admission"
+        "$MEMORY_PY" "$REPO_DIR/infrastructure/check_memory_budget.py" --preflight >>"$LOG" 2>&1 \
+            || fail "capacity admission refused first activation of ${inactive[*]}"
+    fi
+}
+gate_applications "${DEPLOY_APPLICATIONS[@]}"
 
 # ── 0. Python-version SSoT self-heal (config#2791) ──────────────────────────
 # .python-version is the single declared Python version this repo builds

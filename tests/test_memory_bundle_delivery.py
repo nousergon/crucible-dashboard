@@ -54,6 +54,39 @@ def test_bundle_only_never_mutates_services(tmp_path, missing):
 def test_bundle_delivery_precedes_unchanged_application_gate():
     script = (INFRA / "deploy-on-merge.sh").read_text()
     delivery = script.index('install-box-health.sh" --memory-bundle-only')
-    gate = script.index('--maintain-active "${DEPLOY_APPLICATIONS[@]}"')
+    gate = script.index('gate_applications "${DEPLOY_APPLICATIONS[@]}"')
     assert delivery < gate
     assert '|| fail "memory checker bundle publication"' in script[delivery:gate]
+
+
+def _run_gate(active: str, maintain_ok: bool, admit_ok: bool) -> subprocess.CompletedProcess[str]:
+    script = (INFRA / "deploy-on-merge.sh").read_text()
+    helper = script[script.index("gate_applications() {"):]
+    helper = helper[:helper.index("\n}") + 2]
+    shell = f"""
+LOG=/dev/stdout
+REPO_DIR=/fixture
+MEMORY_PY=fake_py
+log() {{ :; }}
+fail() {{ echo "FAIL: $*"; exit 1; }}
+systemctl() {{ [ "$3" = {active} ]; }}
+fake_py() {{
+    case "$2" in
+        --maintain-active) echo "maintain ${{*:3}}"; {str(maintain_ok).lower()} ;;
+        --preflight) echo "admit"; {str(admit_ok).lower()} ;;
+    esac
+}}
+"""
+    return subprocess.run(["bash", "-c", shell + helper + "\ngate_applications old.service new.service\necho deployed\n"],
+                          capture_output=True, text=True)
+
+
+def test_first_activation_goes_through_capacity_admission_not_maintenance():
+    """Review 6417610066: an inactive application in the deploy set was sent to
+    maintenance, refused, and never reached capacity admission."""
+    admitted = _run_gate("old.service", maintain_ok=True, admit_ok=True)
+    assert admitted.stdout.splitlines() == ["maintain old.service", "admit", "deployed"]
+    refused = _run_gate("old.service", maintain_ok=True, admit_ok=False)
+    assert refused.returncode == 1 and "FAIL: capacity admission refused first activation of new.service" in refused.stdout
+    drifted = _run_gate("old.service", maintain_ok=False, admit_ok=True)
+    assert drifted.returncode == 1 and "maintenance would activate" in drifted.stdout
