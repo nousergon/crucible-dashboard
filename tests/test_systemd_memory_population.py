@@ -347,12 +347,21 @@ def test_admission_refuses_an_over_limit_snapshot_even_when_fully_measured(root)
     ]
 
 
-def test_active_maintenance_requires_matching_cap_and_loaded_active_unit(root, monkeypatch):
+def install_dropin(tmp_path, monkeypatch, body="MemoryHigh=80M\nMemoryMax=100M\n"):
+    dropins = tmp_path / "etc"
+    (dropins / "app.service.d").mkdir(parents=True, exist_ok=True)
+    (dropins / "app.service.d" / "99-resource-limits.conf").write_text(
+        "[Service]\nMemoryAccounting=yes\n" + body)
+    monkeypatch.setattr(budget, "_DROPIN_ROOT", dropins)
+
+
+def test_active_maintenance_requires_matching_cap_and_loaded_active_unit(root, tmp_path, monkeypatch):
     group = "/app.service"
     cgroup(root, group)
     properties = {"ActiveState": "active", "LoadState": "loaded", "ControlGroup": group,
                   "Names": "app.service alias.service", "MemoryMax": "104857600", "MemoryHigh": "83886080"}
     monkeypatch.setattr(budget, "_CGROUP_ROOT", root)
+    install_dropin(tmp_path, monkeypatch)
     monkeypatch.setattr(budget, "systemd_show", lambda _unit, prop: properties[prop])
     spec = {"services": [{"unit": "app.service", "memory_max": "100M", "memory_high": "80M"}]}
     assert not budget.maintenance_findings(spec, ["app.service"], {})
@@ -464,12 +473,24 @@ def test_maintenance_compares_loaded_caps_with_the_installed_dropin_not_a_new_bu
                   "Names": "app.service", "MemoryMax": "104857600", "MemoryHigh": "83886080"}
     monkeypatch.setattr(budget, "_CGROUP_ROOT", root)
     monkeypatch.setattr(budget, "systemd_show", lambda _unit, prop: properties[prop])
-    dropins = tmp_path / "etc"
-    (dropins / "app.service.d").mkdir(parents=True)
-    (dropins / "app.service.d" / "99-resource-limits.conf").write_text(
-        "[Service]\nMemoryAccounting=yes\nMemoryHigh=80M\nMemoryMax=100M\n")
-    monkeypatch.setattr(budget, "_DROPIN_ROOT", dropins)
+    install_dropin(tmp_path, monkeypatch)
     raised = {"services": [{"unit": "app.service", "memory_max": "650M", "memory_high": "460M"}]}
     assert not budget.maintenance_findings(raised, ["app.service"], {})
     properties["MemoryMax"] = str(101 * MIB)
     assert "MemoryMax differs from its installed budget" in budget.maintenance_findings(raised, ["app.service"], {})[0]
+
+
+def test_maintenance_refuses_a_missing_or_partial_installed_dropin(root, tmp_path, monkeypatch):
+    """Review 6417538972: without an installed drop-in, or with one that lacks
+    MemoryMax, an unlimited loaded unit must not qualify for maintenance."""
+    group = "/app.service"
+    cgroup(root, group)
+    properties = {"ActiveState": "active", "LoadState": "loaded", "ControlGroup": group,
+                  "Names": "app.service", "MemoryMax": "infinity", "MemoryHigh": "83886080"}
+    monkeypatch.setattr(budget, "_CGROUP_ROOT", root)
+    monkeypatch.setattr(budget, "systemd_show", lambda _unit, prop: properties[prop])
+    monkeypatch.setattr(budget, "_DROPIN_ROOT", tmp_path / "none")
+    spec = {"services": [{"unit": "app.service", "memory_max": "100M", "memory_high": "80M"}]}
+    assert "no installed drop-in" in budget.maintenance_findings(spec, ["app.service"], {})[0]
+    install_dropin(tmp_path, monkeypatch, body="MemoryHigh=80M\n")
+    assert "no installed drop-in" in budget.maintenance_findings(spec, ["app.service"], {})[0]

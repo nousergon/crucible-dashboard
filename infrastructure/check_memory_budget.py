@@ -1741,9 +1741,9 @@ def main() -> int:
             _CGROUP_PATHS.reset(token)
 
 
-def installed_caps(unit: str) -> dict[str, str] | None:
+def installed_caps(unit: str) -> dict[str, str]:
     """The memory caps the last budget install wrote for `unit` (its generated
-    99-resource-limits.conf), or None when no drop-in is installed.
+    99-resource-limits.conf); empty when no drop-in is installed.
 
     Maintenance compares the loaded unit with these, not with the incoming
     budget.yaml: a deploy that changes a unit's caps installs them later
@@ -1754,13 +1754,13 @@ def installed_caps(unit: str) -> dict[str, str] | None:
     """
     conf = _DROPIN_ROOT / f"{unit}.d" / "99-resource-limits.conf"
     if not conf.is_file():
-        return None
+        return {}
     caps: dict[str, str] = {}
     for line in conf.read_text(encoding="utf-8").splitlines():
         key, sep, value = line.strip().partition("=")
         if sep and key in ("MemoryHigh", "MemoryMax", "MemorySwapMax") and value:
             caps[key] = value
-    return caps or None
+    return caps
 
 
 def maintenance_findings(
@@ -1787,10 +1787,9 @@ def maintenance_findings(
             problems.append(f"{unit}: no existing cgroup under its loaded ControlGroup")
             continue
         caps = installed_caps(unit)
-        if caps is None:
-            caps = {"MemoryHigh": declaration["memory_high"], "MemoryMax": declaration["memory_max"]}
-            if swap_cap := declaration.get("memory_swap_max"):
-                caps["MemorySwapMax"] = swap_cap
+        if not {"MemoryHigh", "MemoryMax"} <= caps.keys():
+            problems.append(f"{unit}: no installed drop-in with both MemoryHigh and MemoryMax")
+            continue
         for prop, want in caps.items():
             if parse_bytes(systemd_show(unit, prop)) != parse_bytes(want):
                 problems.append(f"{unit}: loaded {prop} differs from its installed budget")
