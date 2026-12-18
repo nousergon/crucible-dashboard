@@ -1755,7 +1755,7 @@ def installed_caps(unit: str) -> dict[str, str] | None:
     conf = _DROPIN_ROOT / f"{unit}.d" / "99-resource-limits.conf"
     if not conf.is_file():
         return None
-    caps = {}
+    caps: dict[str, str] = {}
     for line in conf.read_text(encoding="utf-8").splitlines():
         key, sep, value = line.strip().partition("=")
         if sep and key in ("MemoryHigh", "MemoryMax", "MemorySwapMax") and value:
