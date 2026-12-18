@@ -1741,6 +1741,28 @@ def main() -> int:
             _CGROUP_PATHS.reset(token)
 
 
+def installed_caps(unit: str) -> dict[str, str] | None:
+    """The memory caps the last budget install wrote for `unit` (its generated
+    99-resource-limits.conf), or None when no drop-in is installed.
+
+    Maintenance compares the loaded unit with these, not with the incoming
+    budget.yaml: a deploy that changes a unit's caps installs them later
+    (install-resource-limits.sh, which checks the new sum itself), so comparing
+    the loaded caps with the new file refused every cap change forever
+    (crucible-dash-api, 2026-12-14 to 2026-12-18). Drift, where the loaded
+    unit no longer matches what was installed, is still refused.
+    """
+    conf = _DROPIN_ROOT / f"{unit}.d" / "99-resource-limits.conf"
+    if not conf.is_file():
+        return None
+    caps = {}
+    for line in conf.read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.strip().partition("=")
+        if sep and key in ("MemoryHigh", "MemoryMax", "MemorySwapMax") and value:
+            caps[key] = value
+    return caps or None
+
+
 def maintenance_findings(
     spec: ObservationSpec, units: list[str], pauses: dict[str, WorkloadPause],
 ) -> list[str]:
@@ -1764,12 +1786,14 @@ def maintenance_findings(
         if not path.is_dir():
             problems.append(f"{unit}: no existing cgroup under its loaded ControlGroup")
             continue
-        caps = {"MemoryHigh": declaration["memory_high"], "MemoryMax": declaration["memory_max"]}
-        if swap_cap := declaration.get("memory_swap_max"):
-            caps["MemorySwapMax"] = swap_cap
+        caps = installed_caps(unit)
+        if caps is None:
+            caps = {"MemoryHigh": declaration["memory_high"], "MemoryMax": declaration["memory_max"]}
+            if swap_cap := declaration.get("memory_swap_max"):
+                caps["MemorySwapMax"] = swap_cap
         for prop, want in caps.items():
             if parse_bytes(systemd_show(unit, prop)) != parse_bytes(want):
-                problems.append(f"{unit}: loaded {prop} differs from its approved budget")
+                problems.append(f"{unit}: loaded {prop} differs from its installed budget")
     return problems
 
 

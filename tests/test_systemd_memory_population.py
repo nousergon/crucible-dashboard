@@ -451,3 +451,25 @@ def test_manager_scope_fork_that_settles_is_not_a_refusal(root, monkeypatch):
     monkeypatch.setattr(memory, "_settled_processes", settles)
     snapshot = memory.reconcile(SPEC, {"app.service": service("app.service", "/app.service")}, {}, root)
     assert snapshot.findings == []
+
+
+def test_maintenance_compares_loaded_caps_with_the_installed_dropin_not_a_new_budget(root, tmp_path, monkeypatch):
+    """2026-12-14 to 12-18: a budget change raising crucible-dash-api's caps could
+    never deploy, because maintenance compared the loaded caps with the NEW budget
+    before the install step that applies it. The installed drop-in is the reference;
+    drift from it is still refused."""
+    group = "/app.service"
+    cgroup(root, group)
+    properties = {"ActiveState": "active", "LoadState": "loaded", "ControlGroup": group,
+                  "Names": "app.service", "MemoryMax": "104857600", "MemoryHigh": "83886080"}
+    monkeypatch.setattr(budget, "_CGROUP_ROOT", root)
+    monkeypatch.setattr(budget, "systemd_show", lambda _unit, prop: properties[prop])
+    dropins = tmp_path / "etc"
+    (dropins / "app.service.d").mkdir(parents=True)
+    (dropins / "app.service.d" / "99-resource-limits.conf").write_text(
+        "[Service]\nMemoryAccounting=yes\nMemoryHigh=80M\nMemoryMax=100M\n")
+    monkeypatch.setattr(budget, "_DROPIN_ROOT", dropins)
+    raised = {"services": [{"unit": "app.service", "memory_max": "650M", "memory_high": "460M"}]}
+    assert not budget.maintenance_findings(raised, ["app.service"], {})
+    properties["MemoryMax"] = str(101 * MIB)
+    assert "MemoryMax differs from its installed budget" in budget.maintenance_findings(raised, ["app.service"], {})[0]
