@@ -234,6 +234,7 @@ LIFECYCLE_FUNCTIONS = (
     "krepis_supports_console_only",
     "publish_console_pages",
     "journal_gauge",
+    "log_run",
     "publish_unpublished_clears",
     "finalize_alert_lifecycle",
 )
@@ -353,21 +354,21 @@ class LifecycleRun:
     def clears_unpublished(self):
         """The value recorded for the health_clears_unpublished gauge.
 
-        A journal line since 2026-10-09 (``journal_gauge``,
+        In the structured journal run record (``journal_gauge``,
         alpha-engine-config-I11792 M1), no longer a CloudWatch series; the
         contract — recorded on every run, zero included — is unchanged.
         """
         assert not any("health_clears_unpublished" in m for m in self.metrics), (
             "health_clears_unpublished went back to CloudWatch without an alarm"
         )
-        for line in (self.proc.stderr or "").splitlines():
-            m = re.search(r"box_health: gauge health_clears_unpublished=(\d+)", line)
-            if m:
-                return int(m.group(1))
-        raise AssertionError(
-            "health_clears_unpublished was not published at all. A gauge that "
-            "only appears when it is non-zero cannot be told from a dead emitter."
-        )
+        (summary,) = [
+            line for line in self.proc.stderr.splitlines()
+            if line.startswith("box_health: run_id=")
+        ]
+        match = re.search(r"\bhealth_clears_unpublished=(\d+)", summary)
+        assert match, "health_clears_unpublished is missing from the run record"
+        return int(match.group(1))
+
 
 
 _FAKE_ALERT_PY = r"""#!/bin/bash
@@ -440,12 +441,18 @@ def run_lifecycle(body: str, tmp_path, overrides: dict | None = None) -> Lifecyc
         f'THROTTLE_STATE_DIR="{state_dir}"',
         f'ALERTED_STATE="{state_dir / "alerted"}"',
         "UNALERTED_CRITICALS=0",
+        "RUN_GAUGES=''",
+        "RUN_OUTCOME=ok",
+        "SECTION_TIMINGS=''",
+        "ENABLED_TIMER_UNITS='fixture.timer '",
+        "SERVICES=(fixture.service)",
+        "attempt=1",
     ])
     script = "\n".join(
         [preamble]
         + [global_assignment(g) for g in LIFECYCLE_GLOBALS]
         + [function_source(f) for f in LIFECYCLE_FUNCTIONS]
-        + [body]
+        + [body, 'log_run "$?" ""']
     )
 
     child = dict(os.environ)

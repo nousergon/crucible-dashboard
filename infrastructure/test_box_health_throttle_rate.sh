@@ -249,8 +249,10 @@ echo "== the baseline must not be refreshed between confirmation samples =="
 # see a ~0 delta, the confirm-on-retry intersection would drop the line, and
 # real throttling would be filtered out by the noise filter. It must be an
 # EXIT trap instead.
-if grep -q 'trap throttle_baseline_write EXIT' "$TARGET_SCRIPT" \
-   && ! awk '/^snapshot_problems\(\) \{/,/^\}/' "$TARGET_SCRIPT" | grep -q 'throttle_baseline_write'; then
+if grep -Fxq 'trap record_run EXIT' "$TARGET_SCRIPT" \
+   && [ "$(extract_fn record_run | grep -cx '        throttle_baseline_write')" -eq 1 ] \
+   && [ "$(grep -c '^[[:space:]]*throttle_baseline_write$' "$TARGET_SCRIPT")" -eq 1 ] \
+   && ! grep -q 'throttle_baseline_write' <<< "$SNAPSHOT_BODY"; then
     echo "ok   - baseline written once per run via EXIT trap, not per sample"
 else
     echo "FAIL - throttle_baseline_write must run once per run (EXIT trap), never inside snapshot_problems"

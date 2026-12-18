@@ -516,7 +516,7 @@ def test_the_scan_runs_once_per_run_and_before_the_samples():
     times, so scanning there would multiply ~140 `systemctl` invocations per tick
     for a graph that cannot change inside the window."""
     scan_at = BOX_HEALTH.index("\ninstall_start_dependency_scan\n")
-    samples_at = BOX_HEALTH.index("confirmed=$(snapshot_problems)")
+    samples_at = BOX_HEALTH.index("confirmed=$(snapshot_problems ")
     assert scan_at < samples_at
     assert BOX_HEALTH.count("\ninstall_start_dependency_scan\n") == 1
 
@@ -541,7 +541,7 @@ def test_the_gauge_is_published_before_the_all_healthy_exit():
     be told from a dead emitter — which is precisely what this check is about, so
     it may not have that shape itself."""
     gauge_at = BOX_HEALTH.index("journal_gauge timers_with_install_start_dependency")
-    first_exit_at = BOX_HEALTH.index("confirmed=$(snapshot_problems)")
+    first_exit_at = BOX_HEALTH.index("confirmed=$(snapshot_problems ")
     assert gauge_at < first_exit_at
 
 

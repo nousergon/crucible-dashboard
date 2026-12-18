@@ -662,6 +662,9 @@ class TestTheUnpublishedGaugeStaysHonest:
         cannot be told from a dead emitter."""
         run = run_lifecycle(_RESOLVE, tmp_path)
         assert run.clears_unpublished == 0
+        assert "outcome=ok" in run.proc.stderr
+        assert "timers_checked=1" in run.proc.stderr
+        assert "box_health: finding=" not in run.proc.stderr
 
 
 class TestWhatPublishClearsAlreadyGotRight:
