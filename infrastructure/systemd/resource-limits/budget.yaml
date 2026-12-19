@@ -1474,6 +1474,16 @@ observe_only:
       so its peaks are recorded and the disposition can be revisited against
       evidence.
 
+  # Keep the previous spelling during the rolling unit-name migration.
+  - unit: box-ci-runner@tests.service
+    reason: >-
+      Observed individually. The existing box-ci.slice enforces the aggregate
+      resource ceiling for the runner instances.
+  - unit: box-ci-runner@principles.service
+    reason: >-
+      Observed individually. The existing box-ci.slice enforces the aggregate
+      resource ceiling for the runner instances.
+
 # Exact platform services observed separately from the application budget.
 # A new name in the live inventory needs its own classification and rationale.
 infrastructure_services:
