@@ -1130,6 +1130,21 @@ timers:
   - unit: systemd-unit-drift-check.timer
     max_staleness: 26h
     note: daily 06:17 UTC + up to 5min randomized delay
+  - unit: stage-watch.timer
+    max_staleness: 26h
+    note: >-
+      Daily (installed on the dashboard box by crucible-dashboard's
+      infrastructure/stage-watch.sh): the staged-workload promotion driver.
+      This row is what ends the `box_health` critical alpha-engine-config-I16339
+      reports — before it existed the timer was enabled, had no `timers:` row,
+      and box_health said so on every 10-minute tick: "unit failed and otherwise
+      unmonitored: stage-watch.service (last run result=exit-code, ...)", with
+      the failing run dating from 2026-12-12. An unmonitored unit is not a
+      monitored one, so the row is added rather than the notice muted: the
+      watchdog can now see the timer stop firing AND judge a failing run
+      against a declared budget, which is the only thing that made this
+      condition legible in the first place. 26h is the same shape as every
+      other daily timer above (two consecutive misses).
   - unit: scan-unlisted-state.timer
     max_staleness: 26h
     note: daily 04:20 UTC + up to 5min randomized delay; the T1-4 unlisted-state
