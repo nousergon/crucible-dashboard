@@ -254,9 +254,16 @@ services:
   # ── alpha-engine ────────────────────────────────────────────────────────
   - unit: nous-ergon-live.service
     port: 8502
-    memory_high: 280M
-    memory_max: 380M
+    memory_high: 470M
+    memory_max: 670M
     note: >-
+      2026-12-20 (automated, alpha-engine-config-I7291): 280M/380M ->
+      470M/670M. Derived, not estimated: memory.peak 282 MiB measured over
+      128.4 days of unit uptime, memory_max at 2.4x that peak and memory_high
+      at 70% of max. If this number looks wrong, the measurement is the thing
+      to argue with — see check_memory_budget.py's proposal block for why
+      those multiples.
+
       2026-08-13: 175M/250M -> 280M/380M. This unit had been pinned at its soft
       cap since at least 2026-08-11: `memory.peak` (175 MiB) == `memory.high`
       (175 MiB) with 34 high-events in the first 40 minutes after a restart, so
@@ -352,9 +359,16 @@ services:
   # ── metron ──────────────────────────────────────────────────────────────
   - unit: metron-api.service
     port: 8000
-    memory_high: 280M
-    memory_max: 350M
+    memory_high: 480M
+    memory_max: 680M
     note: >-
+      2026-12-20 (automated, alpha-engine-config-I7291): 280M/350M ->
+      480M/680M. Derived, not estimated: memory.peak 285 MiB measured over
+      128.4 days of unit uptime, memory_max at 2.4x that peak and memory_high
+      at 70% of max. If this number looks wrong, the measurement is the thing
+      to argue with — see check_memory_budget.py's proposal block for why
+      those multiples.
+
       Was the largest consumer on the box at 384 MiB with FOUR gunicorn/uvicorn
       workers. Now one worker at 202-203 MiB (measured live 2026-07-28,
       peak 203, zero throttle events, /health 200). That is config-I5225 closed
@@ -553,9 +567,16 @@ services:
 
   - unit: nousergon-console.service
     port: 5180
-    memory_high: 300M
-    memory_max: 400M
+    memory_high: 670M
+    memory_max: 950M
     note: >-
+      2026-12-20 (automated, alpha-engine-config-I7291): 300M/400M ->
+      670M/950M. Derived, not estimated: memory.peak 399 MiB measured over
+      120.5 days of unit uptime, memory_max at 2.4x that peak and memory_high
+      at 70% of max. If this number looks wrong, the measurement is the thing
+      to argue with — see check_memory_budget.py's proposal block for why
+      those multiples.
+
       2026-08-21 (alpha-engine-config-I7804): memory_high 200M -> 300M,
       memory_max 224M -> 400M. This is the SAME unit box_health.sh flagged
       CENSORED once already (see the 2026-08-12 entry below) -- it just
@@ -742,9 +763,16 @@ services:
   - unit: llm-egress-proxy.service
     port: 8990
     health_check_path: /__proxy_health__
-    memory_high: 400M
-    memory_max: 570M
+    memory_high: 680M
+    memory_max: 960M
     note: >
+      2026-12-20 (automated, alpha-engine-config-I7291): 400M/570M ->
+      680M/960M. Derived, not estimated: memory.peak 400 MiB measured over
+      20.6 days of unit uptime, memory_max at 2.4x that peak and memory_high
+      at 70% of max. If this number looks wrong, the measurement is the thing
+      to argue with — see check_memory_budget.py's proposal block for why
+      those multiples.
+
       2026-11-22 (automated, alpha-engine-config-I7291): 260M/370M ->
       400M/570M. Derived, not estimated: memory.peak 240 MiB measured over
       70.9 days of unit uptime, memory_max at 2.4x that peak and memory_high
