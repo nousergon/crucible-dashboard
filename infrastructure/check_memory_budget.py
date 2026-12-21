@@ -2144,6 +2144,12 @@ def check_budget(
             rows.append((unit, cap))
 
     timer_jobs = spec.get("timer_jobs") or []
+    # `render` decides who writes the cap and how admission judges it, so a
+    # value that is not a boolean is refused rather than read as "not rendered".
+    breaches.extend(
+        f"{t['unit']} (timer job): render must be true or false"
+        for t in timer_jobs if "render" in t and not isinstance(t["render"], bool)
+    )
 
     if installed:
         # Fold this tick's peaks into the rolling marks (I7294). box_health.sh

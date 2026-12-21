@@ -36,3 +36,16 @@ def test_installer_renders_only_render_true_timer_rows_at_their_declared_caps(tm
     assert set(writes) == {"app.service", "owned.service"}
     assert writes["owned.service"] == "MemoryHigh=70M MemoryMax=90M"
 
+
+
+def test_a_non_boolean_render_key_is_refused_not_read_as_unrendered(tmp_path):
+    spec = yaml.safe_load(BUDGET.read_text())
+    next(j for j in spec["timer_jobs"] if j.get("render"))["render"] = "yes"
+    fixture = tmp_path / "budget.yaml"
+    fixture.write_text(yaml.safe_dump(spec))
+    done = subprocess.run(
+        ["python3", str(REPO_ROOT / "infrastructure" / "check_memory_budget.py"),
+         "--declared", "--quiet", "--budget", str(fixture)],
+        capture_output=True, text=True, check=False)
+    assert done.returncode == 1
+    assert "render must be true or false" in done.stdout + done.stderr
