@@ -2148,7 +2148,7 @@ def check_budget(
     # value that is not a boolean is refused rather than read as "not rendered".
     breaches.extend(
         f"{t['unit']} (timer job): render must be true or false"
-        for t in timer_jobs if "render" in t and not isinstance(t["render"], bool)
+        for t in timer_jobs if "render" in t and not isinstance(cast(object, t["render"]), bool)  # YAML: checked, not trusted
     )
 
     if installed:
