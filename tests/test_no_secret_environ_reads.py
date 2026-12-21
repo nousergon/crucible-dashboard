@@ -38,6 +38,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 # cannot see inside site-packages.
 _DEPENDENCY_PACKAGES = ("nousergon_lib", "krepis")
 
+# The names below are what this test forbids reading, not reads of them.
+# provider-linkage-guard: asserts-absence
 _PINNED_SECRETS = frozenset(
     [
         "ANTHROPIC_API_KEY",
