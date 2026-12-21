@@ -12,8 +12,8 @@ name: waitlist-probe
 # marketing/waitlist site (root) and the live Vires app (/app*, Worker-routed
 # via vires-app-proxy to its own EC2 origin) — see marketing-vires/README.md.
 # fitness.nousergon.ai, the OLD marketing domain, now redirects to
-# vires.nousergon.ai; the `fitness-redirect` job below asserts that redirect
-# stays live so the old bookmarked/linked URL never silently 404s.
+# vires.nousergon.ai; the `edge-routes` job below asserts that redirect and
+# every other edge route, so an old bookmarked/linked URL never silently 404s.
 #
 # How the probe works — and why it is side-effect-free:
 #   1. GET the landing page: asserts 200 + the waitlist form marker is present
@@ -27,11 +27,9 @@ name: waitlist-probe
 #      deployed (the 2026-06-28 outage mode), 500 = D1 binding/DB broken,
 #      non-JSON/ok:false = anything else off the happy path.
 #
-# Alerting: on a main-ref failure the shared notify-ci-failure workflow fires
-# (Telegram + Fleet CI Watch agent dispatch) — same path as post-merge CI reds,
-# so waitlist breakage flows into the standard overseer/alert-drain machinery.
-# The latest run on the Actions page is the "is it healthy right now" surface;
-# console tile follow-up tracked in alpha-engine-config.
+# Alerting: on a main-ref failure the shared notify-ci-failure workflow sends one
+# Telegram page. The latest run on the Actions page is the "is it healthy right
+# now" surface.
 
 on:
   schedule:
@@ -88,38 +86,42 @@ jobs:
         run: |
           echo "**${{ matrix.site }}** (${{ matrix.base }}) probe: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
 
-  # Independent check: fitness.nousergon.ai (the OLD Vires marketing domain,
-  # pre URL-topology-swap) must keep 3xx-redirecting to vires.nousergon.ai —
-  # catches an accidental redirect-rule removal/DNS detach that would silently
-  # 404 every old bookmarked/linked fitness.nousergon.ai URL.
-  fitness-redirect:
+  # Every edge host rule is served by one Cloudflare Worker, which tags each answer with
+  # X-Edge-Worker. Asserting the tag from outside catches a route that was deleted, repointed or
+  # hand-deployed; the site behind it would still answer, but untagged. An app's own health is the
+  # box's checks, so a tagged 5xx is not this probe's failure.
+  edge-routes:
     runs-on: ubuntu-latest
     steps:
-      - name: fitness.nousergon.ai redirects to vires.nousergon.ai
+      - name: Every edge route is served by the edge Worker
         run: |
-          out=$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' --max-time 30 "https://fitness.nousergon.ai/")
-          code="${out%% *}"
-          location="${out#* }"
-          echo "fitness.nousergon.ai/ -> status=$code location=$location"
-          case "$code" in
-            301|302|307|308)
-              ;;
-            *)
-              echo "::error::fitness.nousergon.ai/ returned HTTP $code (expected a 301/302/307/308 redirect to vires.nousergon.ai)"
-              exit 1
-              ;;
-          esac
-          host=$(echo "$location" | sed -E 's#^[a-zA-Z]+://##; s#[/:].*$##')
-          if [ "$host" != "vires.nousergon.ai" ]; then
-            echo "::error::fitness.nousergon.ai/ redirected to '$location' (host '$host'), expected host vires.nousergon.ai"
-            exit 1
-          fi
-          echo "redirect OK ($code -> $location)"
+          failed=0
+          probe() { # url, expected redirect ("" = an app path, tag only)
+            curl -sS -o /dev/null -D /tmp/headers --max-time 30 "$1" || { echo "::error::$1 did not answer"; failed=1; return; }
+            tr -d '\r' < /tmp/headers > /tmp/h
+            status=$(awk 'NR==1{print $2}' /tmp/h)
+            location=$(awk 'tolower($1)=="location:"{print $2}' /tmp/h)
+            echo "$1 -> $status $location"
+            grep -qix 'x-edge-worker: nousergon-edge' /tmp/h || { echo "::error::$1 is not served by the edge Worker"; failed=1; }
+            if [ -n "$2" ] && [ "$status $location" != "301 $2" ]; then
+              echo "::error::$1 answered '$status $location', expected '301 $2'"; failed=1
+            fi
+          }
+          probe "https://fitness.nousergon.ai/a?x=1" "https://vires.nousergon.ai/a?x=1"
+          probe "https://portfolio.nousergon.ai/a?x=1" "https://metron.nousergon.ai/dash/a?x=1"
+          probe "https://metron.nousergon.ai/dash" ""
+          probe "https://vires.nousergon.ai/app/" ""
+          probe "https://telos.nousergon.ai/dash" ""
+          exit "$failed"
 
-  # Telegram + Fleet CI Watch dispatch, only for real (main-ref) probe failures —
-  # same gating convention as ci.yml's notify-main-failure.
+  # Telegram, only for real (main-ref) probe failures. SF_WATCH_DISPATCH_PAT is not passed: its
+  # listener (Fleet CI Watch) is switched off, and a dispatch it never reads suppresses the page.
   notify-failure:
-    needs: [probe, fitness-redirect]
+    needs: [probe, edge-routes]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
-    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@62597e550c08c0b7a7fe0af490cb141e344061b3
-    secrets: inherit
+    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@4ca5d38066cf9d90dd27f3297f747006466e4bf4
+    with:
+      blast_radius_message: "Action: open the run. An edge route is fixed by running the Edge workflow in system-ops; a waitlist failure by redeploying the marketing site."
+    secrets:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
