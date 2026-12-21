@@ -1818,7 +1818,13 @@ def batch_capacity(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int | None) -
         observed = snapshot.observation(unit)
         proposed = parse_bytes(declaration["memory_max"])
         cap = None
-        if observed is not None:
+        if declaration.get("render") is True:
+            # install-resource-limits.sh writes this cap itself, after this
+            # admission and in the same run, so judge the candidate it installs.
+            # The live value (`infinity` before the first install) is not what
+            # will run; --installed still breaches on any live drift from it.
+            cap = proposed
+        elif observed is not None:
             if observed.memory_max is not None:
                 try:
                     cap = parse_bytes(observed.memory_max)

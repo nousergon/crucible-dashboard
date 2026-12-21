@@ -817,10 +817,6 @@ ROUTED_INSTALLERS=(
   # running the gate against the live box before merge, not by inspection.
   "install-cloudwatch-agent-config.sh|stamp|cloudwatch-agent.json,emit_oom_metric.sh,systemd/emit-oom-metric.service,systemd/emit-oom-metric.timer,emit_service_memory.sh,systemd/emit-service-memory.service,systemd/emit-service-memory.timer,systemd/resource-limits/budget.yaml,install-cloudwatch-agent-config.sh"
   "install-auto-patching.sh|files|dnf-automatic.conf:/etc/dnf/automatic.conf,systemd/dnf-automatic-alert.conf:/etc/systemd/system/dnf-automatic.service.d/10-alert.conf,reboot_if_needed.sh:/usr/local/bin/reboot_if_needed.sh,alert_py.sh:/usr/local/bin/alert_py.sh,systemd/reboot-if-needed.service:/etc/systemd/system/reboot-if-needed.service,systemd/reboot-if-needed.timer:/etc/systemd/system/reboot-if-needed.timer"
-  # Before install-resource-limits.sh: its live admission requires every
-  # timer_jobs unit to be loaded at its declared caps, and the Praxis one-shots
-  # get theirs only from these drop-ins (`praxis deploy` renders them uncapped).
-  "install-praxis-memory-limits.sh|files|systemd/praxis-beat.service.d/10-memory.conf:/etc/systemd/system/praxis-beat.service.d/10-memory.conf,systemd/praxis-deploy.service.d/10-memory.conf:/etc/systemd/system/praxis-deploy.service.d/10-memory.conf"
   # Drop-ins are rendered per-unit into /etc/systemd/system/<unit>.d/, so there
   # is no single dst pair; budget.yaml plus the renderer fully determine them.
   "install-resource-limits.sh|stamp|systemd/resource-limits/budget.yaml,install-resource-limits.sh"

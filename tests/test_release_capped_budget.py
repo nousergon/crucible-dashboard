@@ -176,7 +176,8 @@ def test_installer_renders_no_drop_in_for_release_capped_units(tmp_path):
         capture_output=True, text=True, env=child_vars, check=True,
     ).stdout
     rendered = set(re.findall(r"would write /etc/systemd/system/([^/]+)\.d/", out))
-    assert rendered == {s["unit"] for s in declared["services"]}
+    assert rendered == {s["unit"] for s in declared["services"]} | {
+        t["unit"] for t in declared.get("timer_jobs") or [] if t.get("render") is True}
     assert rendered.isdisjoint(e["unit"] for e in declared["release_capped"])
 
 

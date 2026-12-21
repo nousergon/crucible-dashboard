@@ -1340,6 +1340,10 @@ timers:
 # bound — it is provenance for the cap beside it, so a future edit knows whether
 # it is re-deriving or guessing. Nothing recomputes from it, so it cannot rot
 # into a wrong answer.
+#
+# `render: true` (optional) means install-resource-limits.sh writes the row's
+# caps as a memory-only drop-in, for a unit whose owner sets none. Without it the
+# caps are checked here and installed by the unit's own installer.
 timer_jobs:
   - unit: metron-intraday.service
     memory_high: 260M
@@ -1377,43 +1381,55 @@ timer_jobs:
       224. Timer-job caps total 1250 -> 880 MB against ~2246 MB of headroom.
 
   # ── Praxis one-shots (2026-12-21) ─────────────────────────────────────
-  # `praxis deploy` renders both units, and neither sets a memory cap. This repo
-  # adds the caps as drop-ins (infrastructure/systemd/praxis-*.service.d/
-  # 10-memory.conf, installed by install-praxis-memory-limits.sh before
-  # install-resource-limits.sh runs its admission). A drop-in leaves the
-  # release's own unit bytes untouched. Same pattern as morning-signal: the
-  # cap is checked here and applied there, and
-  # tests/test_cap_proposals.py keeps the two in step.
+  # `praxis deploy` renders both units and sets no memory cap on either.
+  # `render: true` makes install-resource-limits.sh write each cap as a
+  # memory-only drop-in (99-resource-limits.conf) from this row, so the row is
+  # the only home of the cap. The release's own unit bytes stay untouched:
+  # `praxis deploy` relinks unit files, never their .d/ directories.
   #
-  # NEITHER CAP IS DERIVED FROM A MEASURED PEAK. This box's systemd reports no
-  # MemoryPeak, and its journal records no peak for either unit. 256M is a
-  # conservative cap, chosen so the deploy is admitted again. Replace it with
-  # caps sized from a measured peak once a run's cgroup memory.peak has been
-  # recorded.
+  # Measured off-box 2026-12-21 against the v0.0.1.post152 praxis-host.lock
+  # (the current release; same build path as v0.0.1.post138), the way
+  # deploy.py venv() builds it: `python -m venv`, then `pip install --no-deps
+  # --require-hashes -r praxis-host.lock`, with an empty pip cache and dropped
+  # page cache (cold), in its own cgroup-v1 memory group. Anonymous memory
+  # (memory.stat total_rss) polled every 20 ms:
+  #   python3.11  181,641,216 bytes (173 MiB) peak
+  #   python3.12  174,653,440 bytes (167 MiB) peak
+  # The charge including page cache peaked at ~1,026,072,576 bytes, but cache
+  # is reclaimable: under a hard limit the same cold build passed at 256M
+  # (with heavy reclaim) and was OOM-killed at 128M. So the build needs
+  # between 128M and 256M of non-reclaimable memory, consistent with the
+  # 173 MiB anonymous peak.
   - unit: praxis-beat.service
-    memory_high: 192M
-    memory_max: 256M
-    measured_peak_mb: null
+    render: true
+    memory_high: 128M
+    memory_max: 192M
+    measured_peak_mb: 51
     note: >-
-      Every minute: `praxis beat`, which runs one health read and one CloudWatch put.
-      Unit rendered by `praxis deploy`; cap from 10-memory.conf in this repo.
-      measured_peak_mb is null because no measurement exists. The unit was not
-      running at the 2026-12-21 22:43Z sample, so 256M is a cap and not a
-      measured peak. Measurement pending: record memory.peak on a run, then
-      re-derive both numbers from it.
+      Every minute: `praxis beat`, one health read and one CloudWatch put.
+      51 MiB is an approximation, not a run of the unit: the anonymous peak
+      (53,170,176 bytes, max of three runs) of `praxis --help` plus importing
+      praxis.host, praxis.deploy and boto3 and creating a CloudWatch client
+      in the post152 venv, off-box 2026-12-21. The health read itself was not
+      exercised (it needs the host's state files), so the cap is 3.8x that
+      figure rather than the 2.4x band. Provisional: re-derive from the unit's
+      cgroup memory.peak on the box.
   - unit: praxis-deploy.service
-    memory_high: 192M
-    memory_max: 256M
-    measured_peak_mb: null
+    render: true
+    memory_high: 384M
+    memory_max: 512M
+    measured_peak_mb: 173
     note: >-
-      Every five minutes: `praxis deploy`. It reconciles the release and, when a
-      new release is due, builds its venv from a hash lock (pip) and restarts
-      the worker. TimeoutStartSec=2h. Unit rendered by `praxis deploy`; cap from
-      10-memory.conf in this repo. measured_peak_mb is null: the only reading is
-      one point sample of MemoryCurrent, ~29 MiB while running at 2026-12-21
-      22:43Z, and that is not a peak. A venv build is the likely peak and was
-      not sampled. 256M is a cap, not a measurement. Measurement pending: record
-      memory.peak on a run that builds a release, then re-derive.
+      Every five minutes: `praxis deploy`. When a release is due it builds the
+      venv (pip, hash lock), renders the units, runs `praxis config check` and
+      `praxis qualify`, then restarts the worker. TimeoutStartSec=2h. 173 MiB
+      is the cold venv-build anonymous peak measured above (python3.11, the
+      larger of the two). 512M is 2.96x it and MemoryHigh 384M is 2.2x, so a
+      build is not throttled. The qualify step runs after the build as
+      separate processes and was not measured; its imports are the ~51 MiB
+      figure on praxis-beat.service above. A non-building run is ~29 MiB
+      (MemoryCurrent point sample, box, 2026-12-21 22:43Z). Provisional until
+      the unit's own cgroup memory.peak is read on the box.
 
 # ── Capped by a pinned release, counted here (Gen) ────────────────────────
 #
@@ -1467,16 +1483,17 @@ release_capped:
     memory_max: 384M
     reason: Gen standalone Slack teammate; MemoryMax set by the pinned Gen release unit file.
     stand_in: ne-qualify-gen-
-  # Praxis's always-on worker. Until 2026-12-07 it was praxis-run.service, a one-shot
-  # in nebatch.slice; an always-on service may not be a batch member, so its cap moved
-  # here. On 2026-12-21 Praxis became a self-deploying release: `praxis deploy` renders
-  # praxis.service from the operator's host config (its `deploy.service` directives) and
-  # links it into place, so that rendered unit, not an ops install and not
-  # install-resource-limits.sh, sets the MemoryMax. It is no longer in nebatch.slice.
-  # 2G is unchanged from praxis-run.service. One point sample, 2026-12-21 22:43Z:
-  # MemoryCurrent 1,228,423,168 bytes (~1.14 GiB). That is a sample, not a peak; this
-  # box's systemd reports no MemoryPeak. The worker supervisor and its parallel claim
-  # slots, with their Git and check children, all run inside this one cap.
+  # Praxis's always-on worker. An always-on service may not be a batch member, so its
+  # cap is counted here. Praxis is a self-deploying release: `praxis deploy` renders
+  # praxis.service from the operator's host config (its `deploy.service` directives,
+  # system-ops praxis/config.yaml) and links it into place, so that rendered unit,
+  # not install-resource-limits.sh, sets the MemoryMax. It is not in nebatch.slice
+  # (system-ops#23). The 2G here is a declaration of that cap, not a second home:
+  # host admission compares the loaded MemoryMax to it byte for byte
+  # (systemd_memory._release_cap_problem), so a change on either side refuses
+  # until both agree. One point sample, 2026-12-21 22:43Z: MemoryCurrent
+  # 1,228,423,168 bytes (~1.14 GiB); a sample, not a peak. The worker supervisor and
+  # its parallel claim slots, with their Git and check children, run inside this cap.
   - unit: praxis.service
     memory_max: 2G
     reason: Praxis always-on worker; MemoryMax set by the Praxis deploy's rendered unit from the operator's host config, not by an ops install.

@@ -27,6 +27,8 @@ def test_dry_run_renders_swap_bound_only_where_declared(tmp_path):
          "memory_swap_max": "25M"},
         {"unit": "unbounded.service", "memory_high": "80M", "memory_max": "100M"},
     ]
+    # Rendered timer jobs are covered in test_resource_limits_timer_render.py.
+    spec["timer_jobs"] = [j for j in spec.get("timer_jobs") or [] if not j.get("render")]
     fixture_budget = tmp_path / "budget.yaml"
     fixture_budget.write_text(yaml.safe_dump(spec))
     child_vars = dict(os.environ, BUDGET=str(fixture_budget), RUNTIME_DROPIN_ROOT=str(tmp_path))
