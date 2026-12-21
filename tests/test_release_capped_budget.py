@@ -287,3 +287,41 @@ def test_rendered_release_cap_is_judged_at_its_candidate_only_in_preflight(root)
     assert any(GEN in f and "infinity" in f for f in live.findings)
     candidate = memory.reconcile(rendered, services, {}, root, candidate=True)
     assert budget.admission_findings(rendered, candidate, 200, candidate=True) == []
+
+
+def installed_check(tmp_path, monkeypatch, capsys, *, live_high, load_state="loaded"):
+    """--installed over a rendered worker row: its drop-in on disk, its loaded caps as given."""
+    rendered = spec("30M")
+    rendered["release_capped"][0].update(render=True, memory_high="20M")
+    dropin = tmp_path / "etc" / f"{GEN}.d" / "99-resource-limits.conf"
+    dropin.parent.mkdir(parents=True)
+    dropin.write_text("[Service]\nMemoryHigh=20M\nMemoryMax=30M\n")
+    live = {APP: {"MemoryMax": "100M", "MemoryHigh": "80M"}, GEN: {"MemoryMax": "30M", "MemoryHigh": live_high}}
+    monkeypatch.setattr(budget, "systemd_show", lambda unit, prop: live[unit].get(prop, "0"))
+    monkeypatch.setattr(budget, "update_peak_marks", lambda *a: None)
+    monkeypatch.setattr(budget, "live_ram_mb", lambda _path: 200)
+    monkeypatch.setattr(budget, "_DROPIN_ROOT", tmp_path / "etc")
+    monkeypatch.setattr(budget, "_RUNTIME_DROPIN_ROOT", tmp_path / "run")
+    monkeypatch.setattr(budget, "_THROTTLE_STATE", tmp_path / "throttle")
+    snapshot = memory.Snapshot("t", {GEN: memory.Observation("release-capped", "observed", None, 0, None,
+                                                              load_state=load_state)}, {}, [])
+    args = argparse.Namespace(quiet=True, emit_check=False, dry_run=False, meminfo=tmp_path / "meminfo")
+    budget.check_budget(args, rendered, snapshot, {})
+    return capsys.readouterr().err
+
+
+def test_a_rendered_worker_running_without_its_memory_high_is_a_breach(tmp_path, monkeypatch, capsys):
+    """reconcile() compares only the worker's MemoryMax; MemoryHigh comes only from the drop-in."""
+    out = installed_check(tmp_path, monkeypatch, capsys, live_high="infinity")
+    assert f"{GEN} (release cap): MemoryHigh drift -- budget declares 20M but systemd has infinity" in out
+
+
+def test_a_rendered_release_drop_in_is_owned_not_orphaned(tmp_path, monkeypatch, capsys):
+    out = installed_check(tmp_path, monkeypatch, capsys, live_high="20M")
+    assert "ORPHAN" not in out and "drift" not in out
+
+
+def test_a_rendered_unit_systemd_does_not_find_is_not_drift(tmp_path, monkeypatch, capsys):
+    """A first install, or a release restore that unlinked the unit, leaves no loaded caps."""
+    out = installed_check(tmp_path, monkeypatch, capsys, live_high="infinity", load_state="not-found")
+    assert "drift" not in out

@@ -82,8 +82,8 @@ class _BudgetLimits(TypedDict, total=False):
     memory_swap_max: str
     uncensor_until: str | datetime
     cap_proposals: str
-    # timer_jobs only: install-resource-limits.sh renders this unit's memory
-    # drop-in, because the unit's owner sets no cap of its own.
+    # timer_jobs and release_capped rows: install-resource-limits.sh renders this
+    # unit's memory drop-in, because the unit's owner sets no cap of its own.
     render: bool
 
 

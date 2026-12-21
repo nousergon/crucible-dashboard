@@ -1673,6 +1673,12 @@ def main() -> int:
     installed = (args.installed or args.emit_check) and not args.declared
 
     spec = cast("MemoryBudget", yaml.safe_load(args.budget.read_text()))
+    # Refused before any mode reads a row: a rendered row with no unit would
+    # otherwise surface as a KeyError deep in whichever check touched it first.
+    if problems := render_problems(spec):
+        for problem in problems:
+            print(f"memory budget refused: {problem}", file=sys.stderr)
+        return 1
     profile: BatchProfile | None = None
     profile_error: str | None = None
     try:
@@ -1992,6 +1998,27 @@ def memory_sample(spec: MemoryBudget, snapshot: Snapshot, meminfo: pathlib.Path)
     return sample
 
 
+def cap_drift(unit: str, label: str, snapshot: Snapshot, declared: dict[str, str]) -> list[str]:
+    """Loaded caps that differ from `declared`. A unit systemd reports not-found
+    (not installed yet, or unlinked by a release restore) holds no memory and is
+    not drift."""
+    row = snapshot.observation(unit)
+    if row is not None and row.load_state == "not-found":
+        return []
+    found: list[str] = []
+    for prop, want in declared.items():
+        try:
+            have = parse_bytes(systemd_show(unit, prop))
+        except RuntimeError as e:
+            return [f"{unit}: {e}"]
+        if have != parse_bytes(want):
+            found.append(
+                f"{unit} ({label}): {prop} drift -- budget declares {want} but systemd has "
+                f"{'infinity' if have == sys.maxsize else str(have // 1024**2) + 'M'}"
+            )
+    return found
+
+
 # Keys a `render: true` row may carry. install-resource-limits.sh renders only
 # MemoryHigh and MemoryMax for it, so any other limit key would be silently
 # dropped; it is refused instead.
@@ -2002,17 +2029,23 @@ _RENDER_KEYS = {
 
 
 def render_problems(spec: MemoryBudget) -> list[str]:
-    """`render` decides who writes a cap and how admission judges it: refuse a
-    non-boolean value, and any key the memory-only renderer would drop."""
-    problems: list[str] = []
+    """`render` decides who writes a cap and how admission judges it: refuse it
+    where nothing reads it (services, which are always rendered), a non-boolean
+    value, a rendered row with no unit, and any key the memory-only renderer
+    would drop."""
+    problems = [f"{row.get('unit', '?')} (services): render applies only to timer_jobs and release_capped"
+                for row in cast("list[dict[str, object]]", spec["services"]) if "render" in row]
     for group, allowed in _RENDER_KEYS.items():
         for row in cast("list[dict[str, object]]", spec.get(group) or []):  # YAML: checked, not trusted
             if "render" not in row:
                 continue
-            if not isinstance(row["render"], bool):
-                problems.append(f"{row['unit']} ({group}): render must be true or false")
+            unit = row.get("unit")
+            if not isinstance(unit, str) or not unit:
+                problems.append(f"a {group} row with render has no unit")
+            elif not isinstance(row["render"], bool):
+                problems.append(f"{unit} ({group}): render must be true or false")
             elif row["render"] and (extra := sorted(row.keys() - allowed)):
-                problems.append(f"{row['unit']} ({group}): render does not install {', '.join(extra)}")
+                problems.append(f"{unit} ({group}): render does not install {', '.join(extra)}")
     return problems
 
 
@@ -2174,7 +2207,6 @@ def check_budget(
             rows.append((unit, cap))
 
     timer_jobs = spec.get("timer_jobs") or []
-    breaches.extend(render_problems(spec))
 
     if installed:
         # Fold this tick's peaks into the rolling marks (I7294). box_health.sh
@@ -2200,48 +2232,19 @@ def check_budget(
         hygiene.extend(orphan_dropins(
             {s["unit"] for s in spec["services"]} | {t["unit"] for t in timer_jobs} | rendered_units(spec)
         ))
-        # A rendered release cap's MemoryMax is compared in reconcile(); its
-        # MemoryHigh, which only the rendered drop-in sets, is compared here.
-        for row in spec.get("release_capped") or []:
-            if row.get("render") is not True or "memory_high" not in row:
-                continue
-            unit = row["unit"]
-            try:
-                have_high = parse_bytes(systemd_show(unit, "MemoryHigh"))
-            except RuntimeError as e:
-                breaches.append(f"{unit}: {e}")
-                continue
-            if have_high != parse_bytes(row["memory_high"]):
-                breaches.append(
-                    f"{unit} (release cap): MemoryHigh drift -- budget declares "
-                    f"{row['memory_high']} but systemd has "
-                    f"{'infinity' if have_high == sys.maxsize else str(have_high // 1024**2) + 'M'}"
-                )
         # Timer jobs are drift-checked exactly like services -- a declared cap
         # that was never installed is the same defect either way. They are only
-        # excluded from the SUM below, not from verification.
+        # excluded from the SUM below, not from verification. A rendered release
+        # cap's MemoryMax is compared in reconcile(); its MemoryHigh, which only
+        # the rendered drop-in sets, is compared here.
         for job in timer_jobs:
-            unit = job["unit"]
-            if unit in absent_pauses:
-                continue
-            try:
-                have = parse_bytes(systemd_show(unit, "MemoryMax"))
-                have_high = parse_bytes(systemd_show(unit, "MemoryHigh"))
-            except RuntimeError as e:
-                breaches.append(f"{unit}: {e}")
-                continue
-            if have != parse_bytes(job["memory_max"]):
-                breaches.append(
-                    f"{unit} (timer job): MemoryMax drift -- budget declares "
-                    f"{job['memory_max']} but systemd has "
-                    f"{'infinity' if have == sys.maxsize else str(have // 1024**2) + 'M'}"
-                )
-            if have_high != parse_bytes(job["memory_high"]):
-                breaches.append(
-                    f"{unit} (timer job): MemoryHigh drift -- budget declares "
-                    f"{job['memory_high']} but systemd has "
-                    f"{'infinity' if have_high == sys.maxsize else str(have_high // 1024**2) + 'M'}"
-                )
+            if job["unit"] not in absent_pauses:
+                breaches.extend(cap_drift(job["unit"], "timer job", snapshot, {
+                    "MemoryMax": job["memory_max"], "MemoryHigh": job["memory_high"]}))
+        for row in spec.get("release_capped") or []:
+            if row.get("render") is True and "memory_high" in row:
+                breaches.extend(cap_drift(row["unit"], "release cap", snapshot,
+                                          {"MemoryHigh": row["memory_high"]}))
 
     total_mb = total_bytes // 1024**2 if total_bytes < sys.maxsize else -1
     total_mb_credited = (
