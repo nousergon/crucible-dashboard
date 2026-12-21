@@ -513,6 +513,19 @@ class TestObserveOnlyDisposition:
             assert entry["unit"] not in capped
 
 
+@pytest.mark.parametrize("unit", ["praxis-beat.service", "praxis-deploy.service"])
+def test_praxis_one_shot_dropin_applies_what_budget_yaml_declares(unit):
+    """`praxis deploy` renders these units with no cap, so the drop-in is the cap.
+
+    Drift between the two would be caught on the box only after a deploy, which
+    the live admission then refuses."""
+    spec = yaml.safe_load(BUDGET.read_text())
+    job = next(j for j in spec["timer_jobs"] if j["unit"] == unit)
+    body = (REPO_ROOT / "infrastructure" / "systemd" / f"{unit}.d" / "10-memory.conf").read_text()
+    assert f"MemoryHigh={job['memory_high']}" in body
+    assert f"MemoryMax={job['memory_max']}" in body
+
+
 class TestTimerJobCapsMatchTheirDropIn:
     """budget.yaml DECLARES timer-job caps; the drop-in APPLIES them.
 

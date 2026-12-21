@@ -1376,6 +1376,45 @@ timer_jobs:
       to the average would OOM the full-episode-plus-TTS path that produces the
       224. Timer-job caps total 1250 -> 880 MB against ~2246 MB of headroom.
 
+  # ── Praxis one-shots (2026-12-21) ─────────────────────────────────────
+  # `praxis deploy` renders both units, and neither sets a memory cap. This repo
+  # adds the caps as drop-ins (infrastructure/systemd/praxis-*.service.d/
+  # 10-memory.conf, installed by install-praxis-memory-limits.sh before
+  # install-resource-limits.sh runs its admission). A drop-in leaves the
+  # release's own unit bytes untouched. Same pattern as morning-signal: the
+  # cap is checked here and applied there, and
+  # tests/test_cap_proposals.py keeps the two in step.
+  #
+  # NEITHER CAP IS DERIVED FROM A MEASURED PEAK. This box's systemd reports no
+  # MemoryPeak, and its journal records no peak for either unit. 256M is a
+  # conservative cap, chosen so the deploy is admitted again. Replace it with
+  # caps sized from a measured peak once a run's cgroup memory.peak has been
+  # recorded.
+  - unit: praxis-beat.service
+    memory_high: 192M
+    memory_max: 256M
+    measured_peak_mb: null
+    note: >-
+      Every minute: `praxis beat`, which runs one health read and one CloudWatch put.
+      Unit rendered by `praxis deploy`; cap from 10-memory.conf in this repo.
+      measured_peak_mb is null because no measurement exists. The unit was not
+      running at the 2026-12-21 22:43Z sample, so 256M is a cap and not a
+      measured peak. Measurement pending: record memory.peak on a run, then
+      re-derive both numbers from it.
+  - unit: praxis-deploy.service
+    memory_high: 192M
+    memory_max: 256M
+    measured_peak_mb: null
+    note: >-
+      Every five minutes: `praxis deploy`. It reconciles the release and, when a
+      new release is due, builds its venv from a hash lock (pip) and restarts
+      the worker. TimeoutStartSec=2h. Unit rendered by `praxis deploy`; cap from
+      10-memory.conf in this repo. measured_peak_mb is null: the only reading is
+      one point sample of MemoryCurrent, ~29 MiB while running at 2026-12-21
+      22:43Z, and that is not a peak. A venv build is the likely peak and was
+      not sampled. 256M is a cap, not a measurement. Measurement pending: record
+      memory.peak on a run that builds a release, then re-derive.
+
 # ── Capped by a pinned release, counted here (Gen) ────────────────────────
 #
 # These units carry a MemoryMax that a qualified release owns: nous-ergon-ops
@@ -1428,15 +1467,19 @@ release_capped:
     memory_max: 384M
     reason: Gen standalone Slack teammate; MemoryMax set by the pinned Gen release unit file.
     stand_in: ne-qualify-gen-
-  # Praxis's always-on worker (2026-12-07). Until then praxis-run.service was a one-shot
-  # in nebatch.slice; an always-on service may not be a batch member, so its cap moves
-  # here. 2G is the MemoryMax its unit already ran under, unchanged: the unit file is
-  # installed only by the pinned Praxis install (nous-ergon-ops install-praxis.sh), whose
-  # install id binds the unit bytes. It runs the worker supervisor and its parallel
-  # claim slots, with their Git and check children, inside that one cap.
-  - unit: praxis-run.service
+  # Praxis's always-on worker. Until 2026-12-07 it was praxis-run.service, a one-shot
+  # in nebatch.slice; an always-on service may not be a batch member, so its cap moved
+  # here. On 2026-12-21 Praxis became a self-deploying release: `praxis deploy` renders
+  # praxis.service from the operator's host config (its `deploy.service` directives) and
+  # links it into place, so that rendered unit, not an ops install and not
+  # install-resource-limits.sh, sets the MemoryMax. It is no longer in nebatch.slice.
+  # 2G is unchanged from praxis-run.service. One point sample, 2026-12-21 22:43Z:
+  # MemoryCurrent 1,228,423,168 bytes (~1.14 GiB). That is a sample, not a peak; this
+  # box's systemd reports no MemoryPeak. The worker supervisor and its parallel claim
+  # slots, with their Git and check children, all run inside this one cap.
+  - unit: praxis.service
     memory_max: 2G
-    reason: Praxis always-on worker; MemoryMax set by the pinned Praxis install's unit file.
+    reason: Praxis always-on worker; MemoryMax set by the Praxis deploy's rendered unit from the operator's host config, not by an ops install.
 
 # ── Observed, deliberately uncapped (alpha-engine-config-I5276) ───────────
 #
