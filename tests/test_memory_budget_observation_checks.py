@@ -664,7 +664,7 @@ class TestRuntimeOverrideAttachesToMainsDriftBreach:
                                  "ActiveEnterTimestampMonotonic": "0"}[prop],
         )
         monkeypatch.setattr(cmb, "ram_mb_from_proc", lambda: 2000)
-        monkeypatch.setattr(cmb, "capture", lambda spec, pauses, root: _capture_fixture(spec, tmp_path))
+        monkeypatch.setattr(cmb, "capture", lambda spec, pauses, root, **_: _capture_fixture(spec, tmp_path))
         monkeypatch.setattr(cmb, "_DROPIN_ROOT", tmp_path / "etc")
         monkeypatch.setattr(cmb, "_THROTTLE_STATE", tmp_path / "throttle-state")
         argv = sys.argv
@@ -774,7 +774,7 @@ class TestUncensorMeasurementWindow:
                                 "ActiveEnterTimestampMonotonic": "0"}[prop],
         )
         monkeypatch.setattr(cmb, "ram_mb_from_proc", lambda: 2000)
-        monkeypatch.setattr(cmb, "capture", lambda spec, pauses, root: _capture_fixture(spec, tmp_path))
+        monkeypatch.setattr(cmb, "capture", lambda spec, pauses, root, **_: _capture_fixture(spec, tmp_path))
         monkeypatch.setattr(cmb, "_DROPIN_ROOT", tmp_path / "etc")
         monkeypatch.setattr(cmb, "_RUNTIME_DROPIN_ROOT", tmp_path / "runtime-empty")
         monkeypatch.setattr(cmb, "_THROTTLE_STATE", tmp_path / "throttle-state")
@@ -867,7 +867,7 @@ class TestUncensorMeasurementWindow:
         monkeypatch.setattr(cmb, "systemd_show",
                              lambda unit, prop: live[unit][prop])
         monkeypatch.setattr(cmb, "ram_mb_from_proc", lambda: 700)
-        monkeypatch.setattr(cmb, "capture", lambda spec, pauses, root: _capture_fixture(spec, tmp_path))
+        monkeypatch.setattr(cmb, "capture", lambda spec, pauses, root, **_: _capture_fixture(spec, tmp_path))
         monkeypatch.setattr(cmb, "_DROPIN_ROOT", tmp_path / "etc")
         monkeypatch.setattr(cmb, "_RUNTIME_DROPIN_ROOT", tmp_path / "runtime-empty")
         monkeypatch.setattr(cmb, "_THROTTLE_STATE", tmp_path / "throttle-state")

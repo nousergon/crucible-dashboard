@@ -165,7 +165,7 @@ def test_declared_check_sums_release_caps_when_the_ram_is_the_boxs(capsys):
     assert "aggregate MemoryMax 160 MB" in capsys.readouterr().err
 
 
-def test_installer_renders_no_drop_in_for_release_capped_units(tmp_path):
+def test_installer_renders_no_drop_in_over_a_release_owned_cap(tmp_path):
     declared = yaml.safe_load(BUDGET.read_text())
     assert declared["release_capped"]
     child_vars = dict(os.environ, BUDGET=str(BUDGET), RUNTIME_DROPIN_ROOT=str(tmp_path))
@@ -176,9 +176,8 @@ def test_installer_renders_no_drop_in_for_release_capped_units(tmp_path):
         capture_output=True, text=True, env=child_vars, check=True,
     ).stdout
     rendered = set(re.findall(r"would write /etc/systemd/system/([^/]+)\.d/", out))
-    assert rendered == {s["unit"] for s in declared["services"]} | {
-        t["unit"] for t in declared.get("timer_jobs") or [] if t.get("render") is True}
-    assert rendered.isdisjoint(e["unit"] for e in declared["release_capped"])
+    assert rendered == {s["unit"] for s in declared["services"]} | memory.rendered_units(declared)
+    assert rendered.isdisjoint(e["unit"] for e in declared["release_capped"] if not e.get("render"))
 
 
 def test_committed_caps_are_the_ruled_gen_caps():
@@ -275,3 +274,16 @@ def test_committed_gen_units_declare_their_drill_stand_ins():
         "ne-native-egress-bridge.service": r"ne\-qualify\-bridge\-[0-9a-f]{12}\.service",
         "nous-ergon-gen.service": r"ne\-qualify\-gen\-[0-9a-f]{12}\.service",
     }
+
+
+def test_rendered_release_cap_is_judged_at_its_candidate_only_in_preflight(root):
+    """praxis.service loads uncapped once its host config stops setting MemoryMax, until
+    install-resource-limits.sh writes the rendered drop-in after its own preflight. The
+    preflight judges the declared cap; every other mode still refuses the live infinity."""
+    rendered = spec("30M")
+    rendered["release_capped"][0]["render"] = True
+    services = {APP: service(APP, "/app.service"), GEN: running_gen(root, "infinity")}
+    live = memory.reconcile(rendered, services, {}, root)
+    assert any(GEN in f and "infinity" in f for f in live.findings)
+    candidate = memory.reconcile(rendered, services, {}, root, candidate=True)
+    assert budget.admission_findings(rendered, candidate, 200, candidate=True) == []

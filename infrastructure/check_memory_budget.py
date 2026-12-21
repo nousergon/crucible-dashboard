@@ -84,7 +84,7 @@ if __name__ == "__main__" and not __package__:
     from batch_memory import BATCH_PROFILE, MIB, BatchProfile, load_batch_profile
     from systemd_memory import (
         CGROUP_ROOT, BatchObservation, BudgetedUnit, MemoryBudget, ObservationSpec,
-        Snapshot, capture, cgroup_path, release_capped_caps, service_names,
+        Snapshot, capture, cgroup_path, release_capped_caps, rendered_units, service_names,
     )
     from workload_pauses import (
         WorkloadPause, load_workload_pauses,
@@ -93,7 +93,7 @@ else:
     from infrastructure.batch_memory import BATCH_PROFILE, MIB, BatchProfile, load_batch_profile
     from infrastructure.systemd_memory import (
         CGROUP_ROOT, BatchObservation, BudgetedUnit, MemoryBudget, ObservationSpec,
-        Snapshot, capture, cgroup_path, release_capped_caps, service_names,
+        Snapshot, capture, cgroup_path, release_capped_caps, rendered_units, service_names,
     )
     from infrastructure.workload_pauses import (
         WorkloadPause, load_workload_pauses,
@@ -1702,9 +1702,9 @@ def main() -> int:
                 raise ValueError(profile_error)
             pauses = load_workload_pauses()
             if profile is None:
-                snapshot = capture(spec, pauses, args.cgroup_root)
+                snapshot = capture(spec, pauses, args.cgroup_root, candidate=args.preflight)
             else:
-                snapshot = capture(spec, pauses, args.cgroup_root, profile=profile)
+                snapshot = capture(spec, pauses, args.cgroup_root, profile=profile, candidate=args.preflight)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             snapshot = Snapshot(
                 _dt.datetime.now(_dt.timezone.utc).isoformat(), {}, {}, [str(error)],
@@ -1720,7 +1720,7 @@ def main() -> int:
     if args.preflight:
         assert snapshot is not None
         try:
-            findings = admission_findings(spec, snapshot, live_ram_mb(args.meminfo))
+            findings = admission_findings(spec, snapshot, live_ram_mb(args.meminfo), candidate=True)
         except (OSError, RuntimeError, ValueError) as error:
             findings = [str(error)]
         for finding in findings:
@@ -1803,8 +1803,16 @@ class BatchCapacity(NamedTuple):
     findings: list[str]
 
 
-def batch_capacity(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int | None) -> BatchCapacity:
-    """Use the tighter of reserve-adjusted working set and legacy charge headroom."""
+def batch_capacity(
+    spec: MemoryBudget, snapshot: Snapshot, ram_mb: int | None, *, candidate: bool = False,
+) -> BatchCapacity:
+    """Use the tighter of reserve-adjusted working set and legacy charge headroom.
+
+    `candidate` is for admission only (--preflight, run by install-resource-limits.sh
+    before its first write): a rendered row is judged at the cap that installer is
+    about to write. Every other caller reads the live cap, so a missing or
+    outranked drop-in (live `infinity`) is a finding, never healthy.
+    """
     reserved = snapshot.batch_reserved_mib
     findings = [message for row in snapshot.batch_groups.values() for message in row.findings]
     if snapshot.batch_profile_error:
@@ -1818,11 +1826,7 @@ def batch_capacity(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int | None) -
         observed = snapshot.observation(unit)
         proposed = parse_bytes(declaration["memory_max"])
         cap = None
-        if declaration.get("render") is True:
-            # install-resource-limits.sh writes this cap itself, after this
-            # admission and in the same run, so judge the candidate it installs.
-            # The live value (`infinity` before the first install) is not what
-            # will run; --installed still breaches on any live drift from it.
+        if candidate and declaration.get("render") is True:
             cap = proposed
         elif observed is not None:
             if observed.memory_max is not None:
@@ -1883,7 +1887,9 @@ def _steady_state_finding(snapshot: Snapshot, limit: int) -> str | None:
     return None
 
 
-def admission_findings(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int) -> list[str]:
+def admission_findings(
+    spec: MemoryBudget, snapshot: Snapshot, ram_mb: int, *, candidate: bool = False,
+) -> list[str]:
     """Evaluate complete coverage, current demand and declared/installed caps."""
     reports = list(dict.fromkeys(snapshot.findings + snapshot.admission_findings))
     declared_ram = int(spec["ram_mb"])
@@ -1922,7 +1928,7 @@ def admission_findings(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int) -> l
             f"{cap_limit / MIB:g} MiB (T1-1)"
         )
     if has_profile or spec.get("timer_jobs"):
-        reports.extend(batch_capacity(spec, snapshot, ram_mb).findings)
+        reports.extend(batch_capacity(spec, snapshot, ram_mb, candidate=candidate).findings)
     return list(dict.fromkeys(reports))
 
 
@@ -1984,6 +1990,30 @@ def memory_sample(spec: MemoryBudget, snapshot: Snapshot, meminfo: pathlib.Path)
                 "findings": capacity.findings,
             }
     return sample
+
+
+# Keys a `render: true` row may carry. install-resource-limits.sh renders only
+# MemoryHigh and MemoryMax for it, so any other limit key would be silently
+# dropped; it is refused instead.
+_RENDER_KEYS = {
+    "timer_jobs": {"unit", "render", "memory_high", "memory_max", "measured_peak_mb", "note"},
+    "release_capped": {"unit", "render", "memory_high", "memory_max", "reason"},
+}
+
+
+def render_problems(spec: MemoryBudget) -> list[str]:
+    """`render` decides who writes a cap and how admission judges it: refuse a
+    non-boolean value, and any key the memory-only renderer would drop."""
+    problems: list[str] = []
+    for group, allowed in _RENDER_KEYS.items():
+        for row in cast("list[dict[str, object]]", spec.get(group) or []):  # YAML: checked, not trusted
+            if "render" not in row:
+                continue
+            if not isinstance(row["render"], bool):
+                problems.append(f"{row['unit']} ({group}): render must be true or false")
+            elif row["render"] and (extra := sorted(row.keys() - allowed)):
+                problems.append(f"{row['unit']} ({group}): render does not install {', '.join(extra)}")
+    return problems
 
 
 def check_budget(
@@ -2144,12 +2174,7 @@ def check_budget(
             rows.append((unit, cap))
 
     timer_jobs = spec.get("timer_jobs") or []
-    # `render` decides who writes the cap and how admission judges it, so a
-    # value that is not a boolean is refused rather than read as "not rendered".
-    breaches.extend(
-        f"{t['unit']} (timer job): render must be true or false"
-        for t in timer_jobs if "render" in t and not isinstance(cast(object, t["render"]), bool)  # YAML: checked, not trusted
-    )
+    breaches.extend(render_problems(spec))
 
     if installed:
         # Fold this tick's peaks into the rolling marks (I7294). box_health.sh
@@ -2173,8 +2198,25 @@ def check_budget(
                 f"window on this box restarts from zero until this is fixed")
 
         hygiene.extend(orphan_dropins(
-            {s["unit"] for s in spec["services"]} | {t["unit"] for t in timer_jobs}
+            {s["unit"] for s in spec["services"]} | {t["unit"] for t in timer_jobs} | rendered_units(spec)
         ))
+        # A rendered release cap's MemoryMax is compared in reconcile(); its
+        # MemoryHigh, which only the rendered drop-in sets, is compared here.
+        for row in spec.get("release_capped") or []:
+            if row.get("render") is not True or "memory_high" not in row:
+                continue
+            unit = row["unit"]
+            try:
+                have_high = parse_bytes(systemd_show(unit, "MemoryHigh"))
+            except RuntimeError as e:
+                breaches.append(f"{unit}: {e}")
+                continue
+            if have_high != parse_bytes(row["memory_high"]):
+                breaches.append(
+                    f"{unit} (release cap): MemoryHigh drift -- budget declares "
+                    f"{row['memory_high']} but systemd has "
+                    f"{'infinity' if have_high == sys.maxsize else str(have_high // 1024**2) + 'M'}"
+                )
         # Timer jobs are drift-checked exactly like services -- a declared cap
         # that was never installed is the same defect either way. They are only
         # excluded from the SUM below, not from verification.

@@ -241,21 +241,33 @@ def test_finite_group_charges_max_and_swap_once_with_an_independent_timer(enviro
     assert any("headroom" in item for item in budget.memory_sample(spec, snapshot, meminfo)["batch_memory"]["findings"])
 
 
-def test_rendered_timer_job_is_admitted_at_the_cap_the_installer_is_about_to_write(environment, tmp_path):
-    """An owner-rendered one-shot loads uncapped (`infinity`) until install-resource-limits.sh
-    writes its drop-in, and that installer runs this admission before its first write. Judging the
-    live cap refused every deploy; judging the candidate admits it and writes nothing on refusal."""
+def owned_uncapped(environment, tmp_path, *, render):
     _, services, _ = environment
     services["owned.service"] = replace(
         service("owned.service", slice_unit="system.slice"), memory_max="infinity")
     row = {"unit": "owned.service", "memory_high": "100M", "memory_max": "150M"}
-    unrendered = {**SPEC, "timer_jobs": [row]}
-    findings = budget.admission_findings(unrendered, reconcile(environment, tmp_path, spec=unrendered), 500)
-    assert any("timer-job caps total" in item for item in findings)
-    rendered = {**SPEC, "timer_jobs": [{**row, "render": True}]}
-    capacity = budget.batch_capacity(rendered, reconcile(environment, tmp_path, spec=rendered), 500)
-    assert capacity.findings == []
-    assert capacity.required_bytes == (160 + 150) * MIB
+    spec = {**SPEC, "timer_jobs": [{**row, "render": True} if render else row]}
+    return spec, reconcile(environment, tmp_path, spec=spec)
+
+
+def test_preflight_admits_a_rendered_timer_job_at_the_cap_the_installer_writes_next(environment, tmp_path):
+    """An owner-rendered one-shot loads uncapped (`infinity`) until install-resource-limits.sh
+    writes its drop-in, and that installer runs admission before its first write. Judging the
+    live cap there refused every deploy."""
+    spec, snapshot = owned_uncapped(environment, tmp_path, render=True)
+    assert budget.admission_findings(spec, snapshot, 500, candidate=True) == []
+    unrendered, snapshot = owned_uncapped(environment, tmp_path, render=False)
+    assert any("timer-job caps total" in item
+               for item in budget.admission_findings(unrendered, snapshot, 500, candidate=True))
+
+
+def test_a_rendered_timer_job_running_uncapped_is_a_finding_outside_preflight(environment, tmp_path):
+    """A missing or outranked rendered drop-in leaves the unit at `infinity`; only the
+    preflight may judge the candidate, so the sample and --installed must not read healthy."""
+    spec, snapshot = owned_uncapped(environment, tmp_path, render=True)
+    assert any("timer-job caps total" in item for item in budget.batch_capacity(spec, snapshot, 500).findings)
+    assert any("timer-job caps total" in item
+               for item in budget.memory_sample(spec, snapshot, environment[2])["admission_findings"])
 
 
 @pytest.mark.parametrize("change,find", [

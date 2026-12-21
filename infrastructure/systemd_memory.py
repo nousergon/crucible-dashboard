@@ -105,6 +105,10 @@ class _ReleaseCappedOptions(TypedDict, total=False):
     #: Unit-name prefix of the release's qualification-drill stand-ins for this unit
     #: (`<prefix><12 hex run id>.service`). See release_stand_ins().
     stand_in: str
+    #: install-resource-limits.sh renders this unit's memory drop-in (the release
+    #: renders the unit with no cap); `memory_high` is then rendered too.
+    render: bool
+    memory_high: str
 
 
 class ReleaseCappedUnit(ClassifiedUnit, _ReleaseCappedOptions):
@@ -692,6 +696,12 @@ def release_cap_bytes(entry: ReleaseCappedUnit) -> int:
     return int(match.group(1)) * _SIZE_UNITS[match.group(2)]
 
 
+def rendered_units(spec: ObservationSpec) -> set[str]:
+    """Owner-rendered units whose memory drop-in install-resource-limits.sh writes."""
+    rows = [*(spec.get("timer_jobs") or []), *(spec.get("release_capped") or [])]
+    return {row["unit"] for row in rows if row.get("render") is True}
+
+
 def release_capped_caps(spec: ObservationSpec) -> dict[str, int]:
     return {entry["unit"]: release_cap_bytes(entry) for entry in spec.get("release_capped") or []}
 
@@ -734,7 +744,7 @@ def _stand_in_problem(production: Service | None, unit: str) -> str | None:
     return None
 
 
-def _release_cap_problem(service: Service, declared: int, live: bool) -> str | None:
+def _release_cap_problem(service: Service, declared: int, live: bool, candidate: bool = False) -> str | None:
     """Name why a release-capped unit's loaded MemoryMax cannot be admitted.
 
     The release unit file is the only place the cap is set. A loaded unit must
@@ -747,6 +757,10 @@ def _release_cap_problem(service: Service, declared: int, live: bool) -> str | N
                 if live else None)
     if service.load != "loaded":
         return f"LoadState {service.load or 'unknown'}, so its release MemoryMax is unknown"
+    if candidate:
+        # Preflight of a rendered row: the installer writes the declared cap right
+        # after this admission, so the declared value is the one judged.
+        return None
     raw = service.memory_max
     if not raw.isdecimal():
         return f"loaded MemoryMax is {raw or 'missing'}, not the declared release cap {declared} bytes"
@@ -957,6 +971,7 @@ def reconcile(
     profile: BatchProfile | None = None, slices: dict[str, Slice] | None = None,
     template_probes: dict[str, str] | None = None,
     unit_state: Callable[[str], tuple[str, str]] | None = None,
+    candidate: bool = False,
 ) -> Snapshot:
     """Report coverage and working set. Every incomplete snapshot blocks admission.
 
@@ -1034,6 +1049,7 @@ def reconcile(
     known_paths = set(owners) | inventory.children.keys()
     mandatory = {unit for unit, (category, _) in classes.items() if category in _MANDATORY_CLASSES}
     release_caps = release_capped_caps(spec)
+    rendered = rendered_units(spec)
     stand_ins = release_stand_ins(spec)
     mandatory.update(unit for unit in pauses if unit.endswith(".service"))
     for unit in sorted(mandatory | unique.keys()):
@@ -1120,7 +1136,8 @@ def reconcile(
         if category == "release-capped" and (declared or stand_in_for):
             capped = declared[0] if declared else stand_in_for
             assert capped is not None
-            problem = _release_cap_problem(service, release_caps[capped], live)
+            problem = _release_cap_problem(service, release_caps[capped], live,
+                                           candidate and capped in rendered)
             if problem is None and stand_in_for is not None:
                 problem = _stand_in_problem(services.get(stand_in_for), stand_in_for)
             if problem is not None:
@@ -1164,14 +1181,17 @@ def reconcile(
 
 def capture(
     spec: ObservationSpec, pauses: dict[str, WorkloadPause], root: Path = CGROUP_ROOT, *,
-    profile: BatchProfile | None = None,
+    profile: BatchProfile | None = None, candidate: bool = False,
 ) -> Snapshot:
+    """`candidate` (preflight only) judges rendered release caps at their declared value."""
     expected = {unit for unit, (category, _) in _declared_classes(spec).items()
                 if category in _MANDATORY_CLASSES}
     expected.update(unit for unit in pauses if unit.endswith(".service"))
     ports: set[int] = listener_ports() if any(pause.port is not None for pause in pauses.values()) else set()
     if profile is None:
-        return reconcile(spec, live_services(expected), pauses, root, ports, unit_state=_unit_state)
+        return reconcile(spec, live_services(expected), pauses, root, ports, unit_state=_unit_state,
+                         candidate=candidate)
     services, probes = _live_services(expected, profile)
     return reconcile(spec, services, pauses, root, ports, profile=profile,
-                     slices=_live_slices(profile), template_probes=probes, unit_state=_unit_state)
+                     slices=_live_slices(profile), template_probes=probes, unit_state=_unit_state,
+                     candidate=candidate)
