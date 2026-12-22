@@ -1,0 +1,63 @@
+# TEMPORARY (crucible-dashboard#1080): measure a cold Praxis release venv build and the
+# beat imports under cgroup v2 on a GitHub-hosted runner. Runs only on pushes to this
+# branch; the branch is deleted once the numbers are recorded.
+name: measure-praxis-cgroup-v2
+on:
+  push:
+    branches: [measure/praxis-cgroup-v2]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [v0.0.1.post138, v0.0.1.post152]
+    steps:
+      - name: Measure
+        env:
+          TAG: ${{ matrix.tag }}
+        run: |
+          set -euo pipefail
+          stat -fc %T /sys/fs/cgroup
+          uname -r; systemctl --version | head -1; python3.12 --version; nproc; free -m
+          W="$RUNNER_TEMP/m"; mkdir -p "$W"
+          curl -fsSL -o "$W/praxis-host.lock" "https://github.com/nousergon/praxis/releases/download/$TAG/praxis-host.lock"
+          sha256sum "$W/praxis-host.lock"
+          cat > "$W/probe.sh" <<'EOF'
+          #!/bin/bash
+          # Run "$@" in this scope's cgroup, then report the scope's memory.peak and events.
+          "$@" > "$PROBE_LOG" 2>&1; rc=$?
+          cg=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+          echo "RESULT tag=$TAG name=$PROBE_NAME limits=$PROBE_LIMITS rc=$rc peak_bytes=$(cat "$cg/memory.peak") $(tr '\n' ' ' < "$cg/memory.events")"
+          EOF
+          chmod +x "$W/probe.sh"
+          run() {  # name "limits" command...
+            local name=$1 limits=$2; shift 2
+            local props=(-p MemoryAccounting=yes)
+            for l in $limits; do props+=(-p "$l"); done
+            sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+            sudo systemd-run --scope --quiet "${props[@]}" \
+              env PATH="$PATH" TAG="$TAG" PROBE_NAME="$name" PROBE_LIMITS="${limits:-none}" PROBE_LOG="$W/$name.log" \
+              "$W/probe.sh" "$@" | tee -a "$W/results.txt"
+          }
+          build() {  # target dir: the deploy.py venv() commands, cold pip cache
+            rm -rf "$1"; python3.12 -m venv "$1" && cp "$W/praxis-host.lock" "$1/" \
+              && PIP_CACHE_DIR="$1.pipcache" "$1/bin/pip" install --no-deps --require-hashes -r "$1/praxis-host.lock"
+          }
+          export -f build; export W
+          run build-unlimited "" bash -c "build $W/v-unl"
+          run build-proposed "MemoryHigh=384M MemoryMax=512M" bash -c "build $W/v-prop"
+          for max in 256M 192M 160M 128M; do
+            run "build-max-$max" "MemoryMax=$max MemorySwapMax=0" bash -c "build $W/v-$max"
+          done
+          V="$W/v-unl/bin"
+          for i in 1 2 3; do
+            run "praxis-help-$i" "" "$V/praxis" --help
+            run "beat-imports-$i" "" "$V/python" -c 'import praxis.host, praxis.deploy, boto3; boto3.client("cloudwatch", region_name="us-east-1")'
+          done
+          echo "== results"; cat "$W/results.txt"
+          { echo '```'; cat "$W/results.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          tail -3 "$W"/build-*.log
