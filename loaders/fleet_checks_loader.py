@@ -107,12 +107,13 @@ def interpret(envelope: dict | None, *, check_id: str, now: datetime) -> CheckRe
     label = envelope.get("label") or check_id
     reported = envelope.get("status") or STATUS_UNREADABLE
     summary = envelope.get("summary") or "(no summary)"
-    ran_at = _parse_iso(envelope.get("ran_at"))
+    times = cast("dict[str, object]", envelope)
+    ran_at = _parse_iso(times.get("ran_at"))
     cadence = envelope.get("cadence_minutes") or DEFAULT_CADENCE_MINUTES
     findings = tuple(envelope.get("findings") or ())
 
     # The check's own limit (its period plus grace). It can only shorten the one here.
-    stated = cast("dict[str, object]", envelope).get("valid_until")
+    stated = times.get("valid_until")
     valid_until = _parse_iso(stated)
 
     if ran_at is None or (stated is not None and valid_until is None):

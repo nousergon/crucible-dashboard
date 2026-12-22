@@ -30446,22 +30446,6 @@
             {
                 "code": "reportUnknownParameterType",
                 "range": {
-                    "startColumn": 15,
-                    "endColumn": 18,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 15,
-                    "endColumn": 18,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportUnknownParameterType",
-                "range": {
                     "startColumn": 14,
                     "endColumn": 22,
                     "lineCount": 1
@@ -30520,14 +30504,6 @@
                 "range": {
                     "startColumn": 14,
                     "endColumn": 26,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportUnknownMemberType",
-                "range": {
-                    "startColumn": 24,
-                    "endColumn": 36,
                     "lineCount": 1
                 }
             },
