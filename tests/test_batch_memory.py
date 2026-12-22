@@ -904,3 +904,24 @@ def test_infinity_live_cap_breaches_in_preflight_installed_and_sample(environmen
             # One breach per unknown cap: the batch check's line for the same unit is not repeated.
             assert output.err.count(f"BREACH: release cap unknown: {ONESHOT}") == 1
             assert "release-cap-unknown" in output.err
+
+
+# ── 2026-12-21 22:26Z: Healthchecks ping instances refused every dashboard deploy ─
+# ("one-shot has no peak/headroom declaration"). Each instance now has its own
+# live-mode row; its template's loaded caps are judged and reserved per instance.
+def test_installed_healthchecks_instance_with_a_row_is_admitted_and_reserved(environment, tmp_path, units):
+    committed = yaml.safe_load((Path(__file__).parent.parent / "infrastructure" / "systemd" / "resource-limits"
+                                / "budget.yaml").read_text())["release_capped"]
+    names = ("healthchecks-ok@praxis-beat.service", "healthchecks-ok@praxis-deploy.service")
+    spec = {**SPEC, "release_capped": [row for row in committed if row["unit"] in names]}
+    assert {row["unit"] for row in spec["release_capped"]} == set(names)
+    template = units / "healthchecks-ok@.service"
+    template.write_text("[Service]\nType=oneshot\nMemoryHigh=32M\nMemoryMax=48M\n")
+    _, services, _ = environment
+    for name in names:
+        services[name] = replace(service(name, slice_unit="system.slice"), memory_max=str(48 * MIB),
+                                 memory_high=str(32 * MIB), need_daemon_reload="no", fragment=str(template))
+    snapshot = reconcile(environment, tmp_path, spec=spec)
+    assert all(snapshot.rows[name].classification == "release-capped" for name in names)
+    assert budget.batch_capacity(spec, snapshot, 500).required_bytes == (160 + 2 * 48) * MIB
+    assert budget.admission_findings(spec, snapshot, 500) == []
