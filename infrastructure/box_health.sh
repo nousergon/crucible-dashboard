@@ -6,7 +6,7 @@
 # runs low or an expected service/port is down. Quiet on success.
 #
 # Co-resident services it guards (port -> service):
-#   5180 nousergon-console.service (console.nousergon.ai v2)
+#   5180 nousergon-console-serve.service (console.nousergon.ai v2)
 #   8502 nous-ergon-live.service  (live.nousergon.ai)
 #   8503 mnemon (bun)             (memory.nousergon.ai)
 #   8505 signal.service           (signal.thecyphering.com)
@@ -196,7 +196,7 @@ else
               crucible-dash-web.service litellm-proxy.service llm-egress-proxy.service \
               llm-egress-proxy-anthropic.service \
               telos-web.service vires.service mnemon.service nousergon-auth.service \
-              nousergon-console.service nginx.service)
+              nousergon-console-serve.service nginx.service)
     PORTS=(8502 8503 8505 8000 3003 8506 3002 3001 8530 4100 5180 8980 8990 8971 443)
     EXPECTED_SERVICE_COUNT=15
     SERVICE_PORT=(
@@ -204,7 +204,7 @@ else
         [metron-api.service]=8000 [metron-dash-web.service]=3003
         [crucible-dash-api.service]=8506 [crucible-dash-web.service]=3002
         [telos-web.service]=3001 [vires.service]=8530 [nousergon-auth.service]=4100
-        [nousergon-console.service]=5180 [litellm-proxy.service]=8980
+        [nousergon-console-serve.service]=5180 [litellm-proxy.service]=8980
         [llm-egress-proxy.service]=8990 [llm-egress-proxy-anthropic.service]=8971
         [nginx.service]=443
     )

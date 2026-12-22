@@ -957,8 +957,8 @@ class TestDurableStateRegistry:
              / "budget.yaml").read_text()
         )
         units = {s["unit"] for s in spec["services"]}
-        assert "nousergon-console.service" in units
-        console = next(s for s in spec["services"] if s["unit"] == "nousergon-console.service")
+        assert "nousergon-console-serve.service" in units
+        console = next(s for s in spec["services"] if s["unit"] == "nousergon-console-serve.service")
         assert console.get("port") == 5180
 
     def test_manifest_exports_declared_paths_for_the_coverage_check(self):

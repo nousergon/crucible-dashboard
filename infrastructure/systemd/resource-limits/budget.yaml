@@ -565,11 +565,18 @@ services:
       2026-07-27 — it was running only because someone had started it by hand,
       and it did not survive the first reboot. Enabled since.
 
-  - unit: nousergon-console.service
+  - unit: nousergon-console-serve.service
     port: 5180
     memory_high: 670M
     memory_max: 950M
     note: >-
+      2026-12-22: the row moves from nousergon-console.service to
+      nousergon-console-serve.service, the unit the console's pinned release
+      runs under host_deploy (pulled from system-ops). Caps unchanged: they
+      were measured on the same process, which keeps its cache directory.
+      The legacy unit keeps its old drop-in until the ops switch-off deletes
+      the unit, so a switch back to it is still capped.
+
       2026-12-20 (automated, alpha-engine-config-I7291): 300M/400M ->
       670M/950M. Derived, not estimated: memory.peak 399 MiB measured over
       120.5 days of unit uptime, memory_max at 2.4x that peak and memory_high
