@@ -110,6 +110,6 @@ now = datetime.now(timezone.utc)
 st.caption(
     f"Source: `s3://alpha-engine-research/{CHECKS_PREFIX}*/latest.json`, discovered "
     f"by prefix. A check is marked **stale** once its artifact is older than "
-    f"{STALE_CADENCE_MULTIPLE}× its own declared cadence, whatever status it last "
-    f"reported. Page rendered {now.strftime('%Y-%m-%d %H:%M:%S UTC')}."
+    f"{STALE_CADENCE_MULTIPLE}× its own declared cadence, or past the `valid_until` "
+    f"it states if that is earlier, whatever status it last reported. Page rendered {now.strftime('%Y-%m-%d %H:%M:%S UTC')}."
 )
