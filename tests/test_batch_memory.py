@@ -279,6 +279,31 @@ def test_between_run_members_require_configured_slice_and_stay_unmeasured(enviro
                for item in reconcile(environment, tmp_path).findings)
 
 
+def test_one_member_named_ahead_of_its_install_does_not_refuse_every_deploy(environment, tmp_path):
+    import shutil
+    root, services, _ = environment
+    ahead = "ahead.service"
+
+    def findings(state, members=("job.service", ahead)):
+        services[ahead] = state
+        snapshot = reconcile(environment, tmp_path, data=payload(groups=[declaration(members=list(members))]))
+        return snapshot.batch_reserved_mib, budget.admission_findings(SPEC, snapshot, 500)
+
+    absent = service(ahead, kind="", slice_unit="", load_state="not-found")
+    assert findings(absent) == (160, [])
+    # Its unit file deleted while it runs: any sign of a process still refuses.
+    for live in ({"group": "/jobs.slice/ahead.service"}, {"main_pid": 77}, {"active": "deactivating"}):
+        reserved, refusals = findings(replace(absent, **live))
+        assert reserved is None and any(f"{ahead}: batch member is not loaded" in item for item in refusals)
+    left_behind = cgroup(root, "/jobs.slice/ahead.service", pids="78")
+    assert findings(absent)[0] is None
+    shutil.rmtree(left_behind)
+    # Installed, it must run in the slice and be named.
+    assert findings(service(ahead)) == (160, [])
+    for refused in (findings(service(ahead, slice_unit="system.slice")), findings(service(ahead), ("job.service",))):
+        assert refused[0] is None and any(ahead in item for item in refused[1])
+
+
 def test_template_probe_must_be_loaded_and_configured_between_runs(environment, tmp_path):
     _, services, _ = environment
     name = "example@batch-memory-validation.service"

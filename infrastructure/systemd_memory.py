@@ -1195,6 +1195,14 @@ def _batch_membership(
         probe = service.unit in probe_only
         identity = f"{declaration} via {service.unit}" if probe else service.unit
         prefix = f"{unit}: {identity}"
+        slice_path = paths[unit]
+        if service.load == "not-found" and not (
+            probe or service.group or service.main_pid or _consuming(service)
+            or (slice_path is not None and (slice_path / service.unit).exists())
+        ):
+            # Named ahead of its install. Neither systemd nor the slice's tree shows it
+            # running, and the slice's whole ceiling is reserved with or without it.
+            continue
         issue: str | None = None
         if any(classes.get(alias, ("", None))[0] == "application" for alias in service.names):
             issue = "application service cannot be a batch member"
