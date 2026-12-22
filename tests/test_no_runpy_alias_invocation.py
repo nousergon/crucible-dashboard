@@ -27,6 +27,7 @@ below guards against.
 from __future__ import annotations
 
 import re
+from importlib.util import find_spec
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -113,6 +114,12 @@ def test_no_runpy_nousergon_lib_shim_invocation_in_box_scripts():
         "Invoke `-m krepis.<module>` instead, or add a REAL nousergon_lib "
         "module to _REAL_NL_MODULE_EXEMPTIONS with justification."
     )
+
+
+def test_the_pinned_nousergon_lib_has_every_module_box_scripts_run():
+    """A nousergon-lib bump that drops one would otherwise fail on the box at night."""
+    missing = [name for name in _REAL_NL_MODULE_EXEMPTIONS if find_spec(name) is None]
+    assert not missing, f"box scripts still run {missing}: move them off before this nousergon-lib bump"
 
 
 def test_no_functional_alpha_engine_lib_import_in_box_scripts():
