@@ -83,7 +83,7 @@ class CheckResult:
         return self.status == STATUS_OK
 
 
-def _parse_iso(raw) -> datetime | None:
+def _parse_iso(raw: object) -> datetime | None:
     if not isinstance(raw, str):
         return None
     try:
