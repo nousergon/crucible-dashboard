@@ -997,7 +997,7 @@ def release_cap_verdict(
     if verdict.kind == "mismatch":
         time.sleep(MISMATCH_RETRY_S)
         current = reread() if reread is not None else service
-        verdict = decide(current, running or (current is not None and _consuming(current)))
+        verdict = decide(current, current is not None and (bool(current.group) or _consuming(current)))
     return verdict
 
 
