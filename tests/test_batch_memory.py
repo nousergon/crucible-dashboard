@@ -904,3 +904,63 @@ def test_infinity_live_cap_breaches_in_preflight_installed_and_sample(environmen
             # One breach per unknown cap: the batch check's line for the same unit is not repeated.
             assert output.err.count(f"BREACH: release cap unknown: {ONESHOT}") == 1
             assert "release-cap-unknown" in output.err
+
+
+# ── An installed one-shot that declares its own cap needs no budget row ───────
+# 2026-12-21 22:26Z: three health-ping one-shots installed from another
+# repository (no budget row) refused every dashboard deploy as "one-shot has no
+# peak/headroom declaration". A unit that carries its own finite cap is judged by
+# release_cap_verdict() as a live row and its loaded MemoryMax is reserved.
+PING = "healthchecks-ok@beat.service"
+
+
+def self_capped_oneshot(units, monkeypatch, unit=PING, *, maximum="48M", loaded=48 * MIB, reload="no"):
+    """An installed one-shot (fragment in a local units dir) whose template sets its caps."""
+    monkeypatch.setattr(memory, "_LOCAL_UNITS", (f"{units}/",))
+    fragment = units / (unit.split("@")[0] + "@.service" if "@" in unit else unit)
+    fragment.write_text(f"[Service]\nType=oneshot\nMemoryHigh=32M\nMemoryMax={maximum}\n")
+    return replace(service(unit, slice_unit="system.slice"), memory_max=str(loaded),
+                   memory_high=str(32 * MIB), need_daemon_reload=reload, fragment=str(fragment))
+
+
+def test_installed_oneshot_with_its_own_cap_and_no_row_is_admitted_and_reserved(
+        environment, tmp_path, units, monkeypatch):
+    _, services, _ = environment
+    services[PING] = self_capped_oneshot(units, monkeypatch)
+    snapshot = reconcile(environment, tmp_path)
+    assert snapshot.rows[PING].classification == "release-capped"
+    assert snapshot.self_capped[PING]["oneshot"] is True
+    assert snapshot.release_caps[PING].bytes == 48 * MIB
+    assert budget.batch_capacity(SPEC, snapshot, 500).required_bytes == (160 + 48) * MIB
+    assert budget.admission_findings(SPEC, snapshot, 500) == []
+
+
+def test_installed_oneshot_with_infinity_memory_max_is_refused_by_name(environment, tmp_path, units, monkeypatch):
+    _, services, _ = environment
+    services[PING] = self_capped_oneshot(units, monkeypatch, maximum="infinity", loaded="infinity")
+    snapshot = reconcile(environment, tmp_path)
+    findings = budget.admission_findings(SPEC, snapshot, 500)
+    assert f"{PING}: one-shot has no peak/headroom declaration; a point sample cannot establish its peak " \
+           "(own unit-file cap loaded MemoryMax: infinity)" in findings
+    assert PING not in snapshot.self_capped and PING not in snapshot.release_caps
+    assert budget.batch_capacity(SPEC, snapshot, 500).required_bytes == 160 * MIB
+
+
+def test_installed_oneshot_needing_daemon_reload_is_refused_by_name(environment, tmp_path, units, monkeypatch):
+    _, services, _ = environment
+    services[PING] = self_capped_oneshot(units, monkeypatch, reload="yes")
+    snapshot = reconcile(environment, tmp_path)
+    assert any(f.startswith(f"{PING}: one-shot has no peak/headroom declaration") and
+               f.endswith("(own unit-file cap NeedDaemonReload: unreloaded)")
+               for f in budget.admission_findings(SPEC, snapshot, 500))
+    assert PING not in snapshot.self_capped
+
+
+def test_each_template_instance_reserves_its_own_cap(environment, tmp_path, units, monkeypatch):
+    _, services, _ = environment
+    other = "healthchecks-ok@deploy.service"
+    services[PING] = self_capped_oneshot(units, monkeypatch)
+    services[other] = self_capped_oneshot(units, monkeypatch, other)
+    snapshot = reconcile(environment, tmp_path)
+    assert set(snapshot.self_capped) == {PING, other}
+    assert budget.batch_capacity(SPEC, snapshot, 500).required_bytes == (160 + 2 * 48) * MIB

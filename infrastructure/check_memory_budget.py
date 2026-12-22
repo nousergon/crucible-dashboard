@@ -1819,8 +1819,8 @@ def release_reservation(spec: ObservationSpec, snapshot: Snapshot | None) -> Rel
     oneshot: dict[str, int] = {}
     unknown: set[str] = set()
     problems: list[str] = []
-    oneshots = live_release_oneshots(spec)
-    for unit, declared in release_capped_caps(spec).items():
+    oneshots = live_release_oneshots(spec, snapshot)
+    for unit, declared in release_capped_caps(spec, snapshot).items():
         if declared is not None:
             steady[unit] = declared
         elif snapshot is not None:
@@ -1844,7 +1844,7 @@ def _checks_batch(spec: ObservationSpec, snapshot: Snapshot | None) -> bool:
     """Batch headroom is evaluated for a batch profile, timer jobs or live one-shots."""
     return snapshot is not None and (
         snapshot.batch_profile is not None or snapshot.batch_profile_error is not None
-        or bool(spec.get("timer_jobs")) or bool(live_release_oneshots(spec))
+        or bool(spec.get("timer_jobs")) or bool(live_release_oneshots(spec, snapshot))
     )
 
 
@@ -1893,7 +1893,7 @@ def batch_capacity(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int | None) -
     # running or not: a timer can start them at any moment.
     release = release_reservation(spec, snapshot)
     for unit in sorted(release.unknown):
-        if unit in live_release_oneshots(spec):
+        if unit in live_release_oneshots(spec, snapshot):
             findings.append(_unknown_oneshot(unit))
             required = None
     if required is not None:
