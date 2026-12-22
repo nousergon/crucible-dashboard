@@ -1831,6 +1831,10 @@ def release_reservation(spec: ObservationSpec, snapshot: Snapshot | None) -> Rel
     return ReleaseReservation(steady, oneshot, unknown)
 
 
+def _unknown_oneshot(unit: str) -> str:
+    return f"release cap unknown: {unit} (one-shot), so batch headroom cannot be verified"
+
+
 def _checks_batch(spec: ObservationSpec, snapshot: Snapshot | None) -> bool:
     """Batch headroom is evaluated for a batch profile, timer jobs or live one-shots."""
     return snapshot is not None and (
@@ -1885,7 +1889,7 @@ def batch_capacity(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int | None) -
     release = release_reservation(spec, snapshot)
     for unit in release.unknown:
         if unit in live_release_oneshots(spec):
-            findings.append(f"release cap unknown: {unit} (one-shot), so batch headroom cannot be verified")
+            findings.append(_unknown_oneshot(unit))
             required = None
     if required is not None:
         required += sum(release.oneshot.values())
@@ -1936,12 +1940,20 @@ def admission_findings(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int) -> l
     has_profile = snapshot.batch_profile is not None or snapshot.batch_profile_error is not None
     if not has_profile and abs(ram_mb - declared_ram) > declared_ram * 0.05:
         reports.append(f"RAM {ram_mb} MiB differs from declared {declared_ram} MiB")
-    ceiling = int(ram_mb * (1 - float(spec["reserve_fraction"]))) * MIB
-    cap_limit = int(ceiling * float(spec["max_overcommit_ratio"]))
     steady_limit = int(ram_mb * MIB * float(spec["max_steady_state_fraction"]))
     if finding := _steady_state_finding(snapshot, steady_limit):
         reports.append(finding)
+    reports.extend(t1_1_findings(spec, snapshot, ram_mb))
+    if _checks_batch(spec, snapshot):
+        reports.extend(batch_capacity(spec, snapshot, ram_mb).findings)
+    return list(dict.fromkeys(reports))
 
+
+def t1_1_findings(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int) -> list[str]:
+    """The T1-1 aggregate over live capacity caps, shared by --preflight and --sample."""
+    reports: list[str] = []
+    ceiling = int(ram_mb * (1 - float(spec["reserve_fraction"]))) * MIB
+    cap_limit = int(ceiling * float(spec["max_overcommit_ratio"]))
     service_caps = 0
     for declaration in spec["services"]:
         unit = declaration["unit"]
@@ -1969,9 +1981,7 @@ def admission_findings(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int) -> l
             f"aggregated application, release-capped and retained resume caps exceed "
             f"{cap_limit / MIB:g} MiB (T1-1)"
         )
-    if _checks_batch(spec, snapshot):
-        reports.extend(batch_capacity(spec, snapshot, ram_mb).findings)
-    return list(dict.fromkeys(reports))
+    return reports
 
 
 def memory_sample(spec: MemoryBudget, snapshot: Snapshot, meminfo: pathlib.Path) -> dict[str, object]:
@@ -1998,6 +2008,13 @@ def memory_sample(spec: MemoryBudget, snapshot: Snapshot, meminfo: pathlib.Path)
     admission = list(dict.fromkeys(snapshot.admission_findings + release_reservation(spec, snapshot).problems))
     if line is not None and (finding := _steady_state_finding(snapshot, line)):
         admission.append(finding)
+    try:
+        if ram is None or ram <= 0:
+            raise ValueError("MemTotal unknown")
+        admission.extend(t1_1_findings(spec, snapshot, ram))
+    except (KeyError, TypeError, ValueError) as error:
+        admission.append(f"cannot evaluate the T1-1 aggregate ({type(error).__name__} in memory_sample)")
+    admission = list(dict.fromkeys(admission))
     sample: dict[str, object] = {
         "schema_version": 3,
         "ts": selected.finished_at if selected is not None else snapshot.timestamp,
@@ -2185,13 +2202,14 @@ def check_budget(
     # box's own: live MemTotal, or the batch profile's expected_ram_mib.
     # budget.yaml's ram_mb predates the box resize that profile records, so
     # off-box without a profile they are listed but not summed. That adds no
-    # bound the file did not already have; the on-box --declared, --installed
-    # and --preflight runs all sum them. A declared-mode row counts its
+    # bound the file did not already have; --declared with a batch profile,
+    # --installed and --preflight sum them. A declared-mode row counts its
     # declared cap; its loaded MemoryMax is compared in reconcile(), which
     # reports a mismatch through snapshot.findings / admission_findings above.
     # A live-mode row counts the loaded MemoryMax reconcile() admitted, so it
-    # is summed only with a snapshot; one whose cap is unknown is a breach
-    # (above).
+    # is summed only with a snapshot (--installed here, --preflight and
+    # --sample in t1_1_findings); --declared, on-box or off-box, never sums
+    # it. One whose cap is unknown is a breach (above).
     release_caps = release.steady
     live_rows = [unit for unit, cap in release_capped_caps(spec).items() if cap is None]
     count_release = installed or ram_from_box
@@ -2365,7 +2383,10 @@ def check_budget(
     if _checks_batch(spec, snapshot):
         assert snapshot is not None
         capacity = batch_capacity(spec, snapshot, ram_mb)
-        breaches.extend(message for message in capacity.findings if message not in snapshot.findings)
+        # An unknown live one-shot is already a `release cap unknown` breach above.
+        duplicate = {_unknown_oneshot(unit) for unit in release.unknown}
+        breaches.extend(message for message in capacity.findings
+                        if message not in snapshot.findings and message not in duplicate)
 
     if not args.quiet or over or ss_over or breaches or hygiene:
         label = "installed" if installed else "declared"

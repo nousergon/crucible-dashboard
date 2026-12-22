@@ -292,7 +292,7 @@ def live_spec(*rows):
         {"unit": WORKER, "owner": OWNER, "reason": "cap set by its unit file"}, *rows]}
 
 
-def live_worker(root, maximum=str(60 * MIB), *, high=str(50 * MIB), reload="no", state="active"):
+def live_worker(root, maximum=str(60 * MIB), *, high=str(10 * MIB), reload="no", state="active"):
     group = ""
     if state == "active":
         cgroup(root, "/worker.service")
@@ -405,3 +405,44 @@ def test_installed_check_sums_the_live_worker_cap_and_breaches_on_unknown(root, 
     err = capsys.readouterr().err
     assert f"BREACH: release cap unknown: {WORKER}: loaded MemoryMax is infinity" in err
     assert "release-cap-unknown" in err
+
+
+def test_live_memory_high_above_memory_max_refuses(root):
+    """MemoryHigh above MemoryMax never throttles: the unit hits the hard cap with no reclaim window."""
+    _, findings = admit_live(root, live_spec(), live_worker(root, str(40 * MIB), high=str(50 * MIB)))
+    assert (f"{WORKER}: loaded MemoryHigh is above MemoryMax, so it gives no reclaim window "
+            "before the hard cap") in findings
+
+
+def test_paused_live_unit_reserves_its_live_cap(root):
+    """A paused live unit skipped the release-capped check, read as unknown and
+    refused every deploy; resuming it must still fit, so its loaded cap is reserved."""
+    from infrastructure.workload_pauses import WorkloadPause
+    pauses = {WORKER: WorkloadPause(None, "test-approval", "paused")}
+    declared = {**live_spec(), "release_capped": live_spec()["release_capped"][:1]}
+    services = {APP: service(APP, "/app.service"), WORKER: live_worker(root, str(20 * MIB), state="inactive")}
+    snapshot = memory.reconcile(declared, services, pauses, root)
+    assert snapshot.rows[WORKER].state == "declared-off"
+    assert snapshot.live_release_caps == {WORKER: 20 * MIB}
+    assert budget.admission_findings(declared, snapshot, 200) == []
+    services[WORKER] = live_worker(root, str(40 * MIB), state="inactive")  # 100 + 40 > 136
+    snapshot = memory.reconcile(declared, services, pauses, root)
+    assert budget.admission_findings(declared, snapshot, 200) == [
+        "aggregated application, release-capped and retained resume caps exceed 136 MiB (T1-1)"]
+    services[WORKER] = live_worker(root, "infinity", state="inactive")
+    snapshot = memory.reconcile(declared, services, pauses, root)
+    assert (f"{WORKER}: loaded MemoryMax is infinity; its unit file must set a finite cap"
+            in budget.admission_findings(declared, snapshot, 200))
+
+
+def test_sample_runs_t1_1_with_the_live_worker_cap(root, tmp_path):
+    """--sample had no T1-1 sum, so a raised but finite live worker cap left no sample finding."""
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(f"MemTotal: {200 * 1024} kB\n")
+    declared = {**live_spec(), "release_capped": live_spec()["release_capped"][:1]}
+    snapshot, _ = admit_live(root, declared, live_worker(root, str(20 * MIB)))
+    assert not any("T1-1" in f for f in budget.memory_sample(declared, snapshot, meminfo)["admission_findings"])
+    shutil.rmtree(root / "worker.service")
+    snapshot, _ = admit_live(root, declared, live_worker(root, str(40 * MIB)))
+    assert ("aggregated application, release-capped and retained resume caps exceed 136 MiB (T1-1)"
+            in budget.memory_sample(declared, snapshot, meminfo)["admission_findings"])

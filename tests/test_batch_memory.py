@@ -885,3 +885,5 @@ def test_infinity_live_cap_breaches_in_preflight_installed_and_sample(environmen
             assert result == 1 and f"memory admission refused: {reason}" in output.err
         else:
             assert result == 1 and f"BREACH: release cap unknown: {reason}" in output.err
+            # One breach per unknown cap: the batch check's line for the same unit is not repeated.
+            assert output.err.count(f"BREACH: release cap unknown: {ONESHOT}") == 1

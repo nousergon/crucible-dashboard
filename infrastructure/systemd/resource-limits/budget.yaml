@@ -1434,9 +1434,10 @@ release_capped:
   # Praxis, live mode: no number here. The cap's one home is the Praxis config
   # (`owner`), rendered into each unit file as MemoryHigh/MemoryMax. Admission
   # reads the loaded values every run, refuses a missing, unparsable or
-  # `infinity` MemoryMax or MemoryHigh, a unit systemd cannot load and
-  # NeedDaemonReload=yes, and reserves the loaded MemoryMax: the worker in the
-  # T1-1 sum, the two one-shots in batch headroom whether running or not.
+  # `infinity` MemoryMax or MemoryHigh, MemoryHigh above MemoryMax, a unit
+  # systemd cannot load and NeedDaemonReload=yes, and reserves the loaded
+  # MemoryMax: the worker in the T1-1 sum, the two one-shots in batch headroom,
+  # whether running, stopped or paused.
   - unit: praxis.service
     owner: &praxis_caps system-ops praxis/config.yaml deploy.caps
     reason: Praxis always-on worker; MemoryHigh/MemoryMax rendered into its unit file from the owner.

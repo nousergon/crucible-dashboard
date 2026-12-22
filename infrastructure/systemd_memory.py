@@ -795,8 +795,9 @@ def _live_cap_problem(service: Service) -> str | None:
     """Name why a live-mode unit's loaded caps cannot be reserved.
 
     Fail closed: a unit systemd cannot load, a MemoryMax or MemoryHigh that is
-    missing, unparsable or `infinity`, or a unit file changed on disk since the
-    last daemon-reload (NeedDaemonReload not `no`) leaves the cap unknown.
+    missing, unparsable or `infinity`, MemoryHigh above MemoryMax, or a unit
+    file changed on disk since the last daemon-reload (NeedDaemonReload not
+    `no`) leaves the cap unknown.
     """
     if service.load != "loaded":
         return (f"LoadState {service.load or 'unknown'}, so the MemoryMax its unit file "
@@ -804,6 +805,8 @@ def _live_cap_problem(service: Service) -> str | None:
     for prop, raw in (("MemoryMax", service.memory_max), ("MemoryHigh", service.memory_high)):
         if not _FINITE_BYTES.fullmatch(raw):
             return f"loaded {prop} is {_shown(raw)}; its unit file must set a finite cap"
+    if int(service.memory_high) > int(service.memory_max):
+        return "loaded MemoryHigh is above MemoryMax, so it gives no reclaim window before the hard cap"
     if service.need_daemon_reload != "no":
         state = "yes" if service.need_daemon_reload == "yes" else _shown(service.need_daemon_reload)
         return f"NeedDaemonReload is {state}, so the loaded caps may not be its unit file's"
@@ -1117,6 +1120,13 @@ def reconcile(
     stand_ins = release_stand_ins(spec)
     live_release_caps: dict[str, int] = {}
     live_release_problems: dict[str, str] = {}
+
+    def record_live(unit: str, service: Service, problem: str | None) -> None:
+        if problem is None:
+            live_release_caps[unit] = int(service.memory_max)
+        else:
+            live_release_problems[unit] = problem
+
     mandatory.update(unit for unit in pauses if unit.endswith(".service"))
     for unit in sorted(mandatory | unique.keys()):
         service = services.get(unit)
@@ -1165,6 +1175,13 @@ def reconcile(
                 if category == "paused-application" and not (live_max and re.fullmatch(r"[1-9][0-9]*", live_max)):
                     pause_note += "; resume requires a declared finite MemoryMax"
                     live_max = None
+                if category == "release-capped" and declared and release_caps[declared[0]] is None:
+                    # Paused, it holds no memory, but resuming it must still fit:
+                    # its loaded cap is checked and reserved like a running one's.
+                    problem = _live_cap_problem(service)
+                    record_live(unit, service, problem)
+                    if problem is not None:
+                        admission_findings.append(f"{unit}: {problem}")
                 rows[unit] = Observation(category, "declared-off", None, 0, live_max, pause_note, service.load)
                 continue
             findings.append(f"{unit}: declared pause does not match systemd, cgroup or listener state")
@@ -1206,10 +1223,7 @@ def reconcile(
             if problem is None and stand_in_for is not None:
                 problem = _stand_in_problem(services.get(stand_in_for), stand_in_for)
             if release_caps[capped] is None:
-                if problem is None:
-                    live_release_caps[unit] = int(service.memory_max)
-                else:
-                    live_release_problems[unit] = problem
+                record_live(unit, service, problem)
             if problem is not None:
                 admission_findings.append(f"{unit}: {problem}")
                 if live:
