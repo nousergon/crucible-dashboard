@@ -906,22 +906,94 @@ def test_infinity_live_cap_breaches_in_preflight_installed_and_sample(environmen
             assert "release-cap-unknown" in output.err
 
 
+# ── An installed one-shot that declares its own cap needs no budget row ───────
+# 2026-12-21 22:26Z: three health-ping one-shots installed from another
+# repository (no budget row) refused every dashboard deploy as "one-shot has no
+# peak/headroom declaration". A unit that carries its own finite cap is judged by
+# release_cap_verdict() as a live row and its loaded MemoryMax is reserved.
+PING = "healthchecks-ok@beat.service"
+
+
+def self_capped_oneshot(units, monkeypatch, unit=PING, *, maximum="48M", loaded=48 * MIB, reload="no"):
+    """An installed one-shot (fragment in a local units dir) whose template sets its caps."""
+    monkeypatch.setattr(memory, "_LOCAL_UNITS", (f"{units}/",))
+    fragment = units / (unit.split("@")[0] + "@.service" if "@" in unit else unit)
+    fragment.write_text(f"[Service]\nType=oneshot\nMemoryHigh=32M\nMemoryMax={maximum}\n")
+    return replace(service(unit, slice_unit="system.slice"), memory_max=str(loaded),
+                   memory_high=str(32 * MIB), need_daemon_reload=reload, fragment=str(fragment))
+
+
+def test_installed_oneshot_with_its_own_cap_and_no_row_is_admitted_and_reserved(
+        environment, tmp_path, units, monkeypatch):
+    _, services, _ = environment
+    services[PING] = self_capped_oneshot(units, monkeypatch)
+    snapshot = reconcile(environment, tmp_path)
+    assert snapshot.rows[PING].classification == "release-capped"
+    assert snapshot.self_capped[PING]["oneshot"] is True
+    assert snapshot.release_caps[PING].bytes == 48 * MIB
+    assert budget.batch_capacity(SPEC, snapshot, 500).required_bytes == (160 + 48) * MIB
+    assert budget.admission_findings(SPEC, snapshot, 500) == []
+
+
+def test_installed_oneshot_with_infinity_memory_max_is_refused_by_name(environment, tmp_path, units, monkeypatch):
+    _, services, _ = environment
+    services[PING] = self_capped_oneshot(units, monkeypatch, maximum="infinity", loaded="infinity")
+    snapshot = reconcile(environment, tmp_path)
+    findings = budget.admission_findings(SPEC, snapshot, 500)
+    assert f"{PING}: one-shot has no peak/headroom declaration; a point sample cannot establish its peak " \
+           "(own unit-file cap loaded MemoryMax: infinity)" in findings
+    assert PING not in snapshot.self_capped and PING not in snapshot.release_caps
+    assert budget.batch_capacity(SPEC, snapshot, 500).required_bytes == 160 * MIB
+
+
+def test_installed_oneshot_needing_daemon_reload_is_refused_by_name(environment, tmp_path, units, monkeypatch):
+    _, services, _ = environment
+    services[PING] = self_capped_oneshot(units, monkeypatch, reload="yes")
+    snapshot = reconcile(environment, tmp_path)
+    assert any(f.startswith(f"{PING}: one-shot has no peak/headroom declaration") and
+               f.endswith("(own unit-file cap NeedDaemonReload: unreloaded)")
+               for f in budget.admission_findings(SPEC, snapshot, 500))
+    assert PING not in snapshot.self_capped
+
+
+def test_each_template_instance_reserves_its_own_cap(environment, tmp_path, units, monkeypatch):
+    _, services, _ = environment
+    other = "healthchecks-ok@deploy.service"
+    services[PING] = self_capped_oneshot(units, monkeypatch)
+    services[other] = self_capped_oneshot(units, monkeypatch, other)
+    snapshot = reconcile(environment, tmp_path)
+    assert set(snapshot.self_capped) == {PING, other}
+    assert budget.batch_capacity(SPEC, snapshot, 500).required_bytes == (160 + 2 * 48) * MIB
 # ── 2026-12-21 22:26Z: Healthchecks ping instances refused every dashboard deploy ─
-# ("one-shot has no peak/headroom declaration"). Each instance now has its own
-# live-mode row; its template's loaded caps are judged and reserved per instance.
-def test_installed_healthchecks_instance_with_a_row_is_admitted_and_reserved(environment, tmp_path, units):
+# ("one-shot has no peak/headroom declaration"). With no row, each instance is
+# admitted on its template's loaded caps, judged and reserved per instance.
+def test_installed_healthchecks_instance_without_a_row_is_admitted_and_reserved(
+        environment, tmp_path, units, monkeypatch):
     committed = yaml.safe_load((Path(__file__).parent.parent / "infrastructure" / "systemd" / "resource-limits"
-                                / "budget.yaml").read_text())["release_capped"]
+                                / "budget.yaml").read_text())
     names = ("healthchecks-ok@praxis-beat.service", "healthchecks-ok@praxis-deploy.service")
-    spec = {**SPEC, "release_capped": [row for row in committed if row["unit"] in names]}
-    assert {row["unit"] for row in spec["release_capped"]} == set(names)
-    template = units / "healthchecks-ok@.service"
-    template.write_text("[Service]\nType=oneshot\nMemoryHigh=32M\nMemoryMax=48M\n")
+    assert not {row["unit"] for row in committed["release_capped"]} & set(names)
     _, services, _ = environment
     for name in names:
-        services[name] = replace(service(name, slice_unit="system.slice"), memory_max=str(48 * MIB),
-                                 memory_high=str(32 * MIB), need_daemon_reload="no", fragment=str(template))
-    snapshot = reconcile(environment, tmp_path, spec=spec)
+        services[name] = self_capped_oneshot(units, monkeypatch, name)
+    snapshot = reconcile(environment, tmp_path)
     assert all(snapshot.rows[name].classification == "release-capped" for name in names)
-    assert budget.batch_capacity(spec, snapshot, 500).required_bytes == (160 + 2 * 48) * MIB
-    assert budget.admission_findings(spec, snapshot, 500) == []
+    assert set(snapshot.self_capped) == set(names)
+    assert budget.batch_capacity(SPEC, snapshot, 500).required_bytes == (160 + 2 * 48) * MIB
+    assert budget.admission_findings(SPEC, snapshot, 500) == []
+
+
+def test_self_capped_oneshots_that_together_exceed_the_room_are_refused(environment, tmp_path, units, monkeypatch):
+    """Self-capped units never bypass the total: each fits alone, together they do not."""
+    _, services, _ = environment
+    names = [f"healthchecks-ok@job{index}.service" for index in range(3)]
+    for name in names:
+        services[name] = self_capped_oneshot(units, monkeypatch, name, maximum="1G", loaded=1024 * MIB)
+    snapshot = reconcile(environment, tmp_path)
+    assert set(snapshot.self_capped) == set(names)
+    capacity = budget.batch_capacity(SPEC, snapshot, 500)
+    assert capacity.required_bytes == (160 + 3 * 1024) * MIB
+    assert capacity.headroom_bytes is not None and capacity.required_bytes > capacity.headroom_bytes
+    findings = budget.admission_findings(SPEC, snapshot, 500)
+    assert any(f.startswith(f"timer-job caps total {160 + 3 * 1024} MiB against at most") and
+               "of application headroom" in f for f in findings)

@@ -161,7 +161,7 @@ def test_undeclared_unit_is_still_refused(root):
                 "stray.service": service("stray.service", "/stray.service")}
     snapshot = memory.reconcile(spec("30M"), services, {}, root)
     findings = budget.admission_findings(spec("30M"), snapshot, 200)
-    assert "stray.service: service has no declared memory classification" in findings
+    assert any(f.startswith("stray.service: service has no declared memory classification") for f in findings)
 
 
 def test_declared_check_sums_release_caps_when_the_ram_is_the_boxs(capsys):
@@ -200,10 +200,6 @@ def test_committed_caps_are_the_ruled_gen_caps():
         "praxis.service": None,
         "praxis-deploy.service": None,
         "praxis-beat.service": None,
-        # Healthchecks pings: live mode, caps set by system-ops unit files.
-        "healthchecks-ok@praxis-beat.service": None,
-        "healthchecks-ok@praxis-deploy.service": None,
-        "healthchecks-test.service": None,
     }
 
 
@@ -265,7 +261,7 @@ def test_a_stand_in_with_another_cap_refuses(root):
                                   "ne-qualify-routerx-1fee3f474aff.service"])
 def test_only_the_declared_stand_in_shape_is_classified(root, name):
     _, findings = drill(root, name=name)
-    assert f"{name}: service has no declared memory classification" in findings
+    assert any(f.startswith(f"{name}: service has no declared memory classification") for f in findings)
 
 
 def test_stand_ins_do_not_change_the_t1_1_aggregate():
@@ -359,6 +355,18 @@ def test_t1_1_includes_the_live_worker_cap(root, units):
     assert findings == [] and snapshot.release_caps[WORKER].bytes == 20 * MIB
     shutil.rmtree(root / "worker.service")
     _, findings = admit_live(root, worker_only(), live_worker(root, units, 40 * MIB))  # 100 + 40 > 136
+    assert findings == ["aggregated application, release-capped and retained resume caps exceed 136 MiB (T1-1)"]
+
+
+def test_an_installed_service_with_its_own_cap_and_no_row_enters_the_t1_1_sum(root, units, monkeypatch):
+    """Without a row, a self-capped service must still be summed: 100 + 40 > 136."""
+    monkeypatch.setattr(memory, "_LOCAL_UNITS", (f"{units}/",))
+    no_rows = {**spec(), "release_capped": []}
+    snapshot, findings = admit_live(root, no_rows, live_worker(root, units, 20 * MIB))
+    assert findings == [] and snapshot.release_caps[WORKER].bytes == 20 * MIB
+    assert "oneshot" not in snapshot.self_capped[WORKER]
+    shutil.rmtree(root / "worker.service")
+    _, findings = admit_live(root, no_rows, live_worker(root, units, 40 * MIB, state="inactive"))
     assert findings == ["aggregated application, release-capped and retained resume caps exceed 136 MiB (T1-1)"]
 
 

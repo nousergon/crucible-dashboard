@@ -221,8 +221,11 @@ class Snapshot:
     batch_groups: dict[str, BatchObservation] = field(default_factory=dict)
     admission_cuts: tuple[AdmissionCut, ...] = ()
     #: release_cap_verdict() for every release-capped unit systemd reported
-    #: (declared, live and stand-in rows): the only record of their caps.
+    #: (declared, live, stand-in and self-capped rows): the only record of their caps.
     release_caps: dict[str, CapVerdict] = field(default_factory=dict)
+    #: Live-mode rows reconcile() wrote for in-scope units that have no budget
+    #: row but declare a finite cap in their own unit file. See self_capped_row().
+    self_capped: dict[str, ReleaseCappedUnit] = field(default_factory=dict)
 
     def observation(self, name: str) -> Observation | None:
         return self.rows.get(self.aliases.get(name, name))
@@ -754,14 +757,45 @@ def release_cap_bytes(entry: ReleaseCappedUnit) -> int | None:
     return int(match.group(1)) * _SIZE_UNITS[match.group(2)]
 
 
-def release_capped_caps(spec: ObservationSpec) -> dict[str, int | None]:
+#: The owner of a self-capped row: the unit's own loaded unit file.
+SELF_CAPPED_OWNER = "its own unit file (no budget row)"
+SELF_CAPPED_REASON = "self-capped: finite MemoryHigh/MemoryMax in its own unit file, reserved as loaded"
+
+
+def self_capped_row(unit: str, oneshot: bool) -> ReleaseCappedUnit:
+    """The live-mode row for an in-scope unit that has no budget row.
+
+    WHY (2026-12-21). Every new job installed from another repository needed a
+    hand-kept row here before the dashboard could deploy; three Praxis health
+    pings without one refused every deploy. A unit that carries its own finite
+    MemoryHigh/MemoryMax is judged by release_cap_verdict() exactly as a
+    live-mode row, and its loaded MemoryMax is reserved the same way: a service
+    in the T1-1 sum, a one-shot in batch headroom. Each template instance is its
+    own unit and reserves its own cap. A unit whose verdict is not ok keeps the
+    unclassified refusal.
+    """
+    row = ReleaseCappedUnit(unit=unit, reason=SELF_CAPPED_REASON, owner=SELF_CAPPED_OWNER)
+    if oneshot:
+        row["oneshot"] = True
+    return row
+
+
+def release_rows(spec: ObservationSpec, snapshot: Snapshot | None = None) -> list[ReleaseCappedUnit]:
+    """The budget's release_capped rows, plus the snapshot's self-capped rows."""
+    rows = list(spec.get("release_capped") or [])
+    if snapshot is not None:
+        rows.extend(snapshot.self_capped.values())
+    return rows
+
+
+def release_capped_caps(spec: ObservationSpec, snapshot: Snapshot | None = None) -> dict[str, int | None]:
     """Every release-capped unit's declared cap; None for a live-mode row."""
-    return {entry["unit"]: release_cap_bytes(entry) for entry in spec.get("release_capped") or []}
+    return {entry["unit"]: release_cap_bytes(entry) for entry in release_rows(spec, snapshot)}
 
 
-def live_release_oneshots(spec: ObservationSpec) -> set[str]:
+def live_release_oneshots(spec: ObservationSpec, snapshot: Snapshot | None = None) -> set[str]:
     """Live-mode one-shots: reserved in batch headroom, not in the T1-1 sum."""
-    return {entry["unit"] for entry in spec.get("release_capped") or []
+    return {entry["unit"] for entry in release_rows(spec, snapshot)
             if release_cap_bytes(entry) is None and entry.get("oneshot")}
 
 
@@ -1284,6 +1318,7 @@ def reconcile(
     stand_ins = release_stand_ins(spec)
     rows_by_unit = {row["unit"]: row for row in spec.get("release_capped") or []}
     cap_verdicts: dict[str, CapVerdict] = {}
+    self_capped: dict[str, ReleaseCappedUnit] = {}
 
     def judge_cap(unit: str, owner: str, service: Service | None, running: bool, stand_in: bool) -> CapVerdict:
         """Run release_cap_verdict() and record it. A refusal goes to admission
@@ -1383,16 +1418,30 @@ def reconcile(
         installed_application = (
             service.fragment.startswith(_LOCAL_UNITS) or bool(service.triggered_by & declared_timers)
         )
-        if category == "unclassified" and (live or installed_application):
-            if service.kind == "oneshot":
-                category = "unbudgeted-oneshot"
-                reason = "one-shot has no peak/headroom declaration; a point sample cannot establish its peak"
-            else:
-                reason = "service has no declared memory classification"
-            admission_findings.append(f"{unit}: {reason}")
-            if live:
-                findings.append(f"{unit}: {reason}")
         cap_kind = None
+        if category == "unclassified" and (live or installed_application):
+            # Same scope as before: only a live or installed unit is judged.
+            # Admitted only with a finite cap reserved; anything else refuses.
+            own = self_capped_row(unit, service.kind == "oneshot")
+            verdict = release_cap_verdict(
+                own, service, root, running=live,
+                reread=functools.partial(refresh, unit) if refresh is not None else None,
+            )
+            if verdict.ok:
+                category, reason = "release-capped", own["reason"]
+                self_capped[unit] = own
+                cap_verdicts[unit] = verdict
+                cap_kind, live_max = verdict.kind, str(verdict.bytes)
+            else:
+                if service.kind == "oneshot":
+                    category = "unbudgeted-oneshot"
+                    reason = "one-shot has no peak/headroom declaration; a point sample cannot establish its peak"
+                else:
+                    reason = "service has no declared memory classification"
+                reason += f" (own unit-file cap {verdict.where}: {verdict.kind})"
+                admission_findings.append(f"{unit}: {reason}")
+                if live:
+                    findings.append(f"{unit}: {reason}")
         if category == "release-capped" and (declared or stand_in_for):
             capped = declared[0] if declared else stand_in_for
             assert capped is not None
@@ -1433,7 +1482,7 @@ def reconcile(
         datetime.now(timezone.utc).isoformat(), rows, paths, list(dict.fromkeys(findings)),
         admission_findings, aliases, profile, batch_groups=batch_groups,
         admission_cuts=tuple(cut for cut in (first, last) if cut is not None),
-        release_caps=cap_verdicts,
+        release_caps=cap_verdicts, self_capped=self_capped,
     )
 
 
