@@ -42,7 +42,7 @@ def watchdog_units_and_ports():
         (REPO_ROOT / "infrastructure" / "systemd" / "resource-limits"
          / "budget.yaml").read_text()
     )
-    for svc in spec["services"]:
+    for svc in [*spec["services"], *spec.get("release_capped", [])]:
         units.add(svc["unit"])
         if str(svc.get("port", "none")) != "none":
             ports.add(str(svc["port"]))
@@ -50,8 +50,9 @@ def watchdog_units_and_ports():
     box_health = (REPO_ROOT / "infrastructure" / "box_health.sh").read_text()
     # Tolerates indentation and backslash line-continuations; the arrays live
     # inside an if/else now.
-    for name, sink in (("SERVICES", units), ("PORTS", ports)):
-        m = re.search(rf"^\s*{name}=\((.*?)\)", box_health, re.M | re.S)
+    for name, sink in (("SERVICES", units), ("RELEASE_CAPPED", units), ("PORTS", ports)):
+        # Indented: the fallback's arrays, not a top-level empty default.
+        m = re.search(rf"^\s+{name}=\((.*?)\)", box_health, re.M | re.S)
         assert m, f"box_health.sh must declare a fallback {name}=(...) array"
         sink.update(m.group(1).replace("\\\n", " ").split())
 
@@ -949,17 +950,18 @@ class TestDurableStateRegistry:
 
     def test_nousergon_console_is_in_the_service_registry(self):
         # Enabled on the box 2026-08-04 without a budget.yaml row → watchdog
-        # named it unmonitored. budget.yaml is the only enrollment path.
+        # named it unmonitored. budget.yaml is the only enrollment path. Both
+        # console units stay enrolled through the host_deploy cutover: serve
+        # with its port, the legacy unit until the ops switch-off deletes it.
         import yaml
 
         spec = yaml.safe_load(
             (REPO_ROOT / "infrastructure" / "systemd" / "resource-limits"
              / "budget.yaml").read_text()
         )
-        units = {s["unit"] for s in spec["services"]}
-        assert "nousergon-console-serve.service" in units
-        console = next(s for s in spec["services"] if s["unit"] == "nousergon-console-serve.service")
-        assert console.get("port") == 5180
+        rows = {r["unit"]: r for r in spec["release_capped"]}
+        assert rows["nousergon-console-serve.service"].get("port") == 5180
+        assert "nousergon-console.service" in rows
 
     def test_manifest_exports_declared_paths_for_the_coverage_check(self):
         import subprocess

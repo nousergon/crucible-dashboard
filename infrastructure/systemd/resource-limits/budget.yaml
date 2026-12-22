@@ -565,121 +565,6 @@ services:
       2026-07-27 — it was running only because someone had started it by hand,
       and it did not survive the first reboot. Enabled since.
 
-  - unit: nousergon-console-serve.service
-    port: 5180
-    memory_high: 670M
-    memory_max: 950M
-    note: >-
-      2026-12-22: the row moves from nousergon-console.service to
-      nousergon-console-serve.service, the unit the console's pinned release
-      runs under host_deploy (pulled from system-ops). Caps unchanged: they
-      were measured on the same process, which keeps its cache directory.
-      The legacy unit keeps its old drop-in until the ops switch-off deletes
-      the unit, so a switch back to it is still capped.
-
-      2026-12-20 (automated, alpha-engine-config-I7291): 300M/400M ->
-      670M/950M. Derived, not estimated: memory.peak 399 MiB measured over
-      120.5 days of unit uptime, memory_max at 2.4x that peak and memory_high
-      at 70% of max. If this number looks wrong, the measurement is the thing
-      to argue with — see check_memory_budget.py's proposal block for why
-      those multiples.
-
-      2026-08-21 (alpha-engine-config-I7804): memory_high 200M -> 300M,
-      memory_max 224M -> 400M. This is the SAME unit box_health.sh flagged
-      CENSORED once already (see the 2026-08-12 entry below) -- it just
-      recurred. Read live off the cgroup at 22:03 UTC:
-
-        memory.current   182.2 MiB    memory.high (cap)  200.0 MiB
-        memory.peak      200.25 MiB   memory.max (cap)   224.0 MiB
-        memory.events    high=99, max=0, oom_kill=0
-        anon+swap        167.25 MiB (162.2 anon + 5.0 swap)
-        pressure         full avg300=0.00, total=366 ms cumulative
-
-      peak has reached high, so 200.25 MiB is a CENSORED reading exactly like
-      the 84.1 MiB one below -- it reports the cap, not the demand. The
-      30+-hour AlphaEngine/Host ServiceMemoryMiB series for this unit (the
-      uncensored anon+swap instrument built for I7804/litellm) is flat at
-      167 MB the entire window, so steady state is not the problem; the 99
-      high-throttle events and the pinned peak trace to this unit's own
-      documented BUILDER spikes (below: "a full pass takes 93.5s against a
-      60s cadence, so the process is rebuilding 61% of the time") pushing
-      transiently above 200 MiB, not a resident growth.
-
-      DO NOT re-cap to just above 200 MiB -- that is the exact I5237/2026-08-12
-      mistake repeating a second time on the same unit. Applying this unit's
-      OWN stated rule ("~2x the censored floor: enough that the NEXT reading
-      is uncensored") against the current censored pair: 300M/400M is 1.5x
-      the prior 200M/224M, comfortably clear of both the 200.25 MiB observed
-      peak and the builder-spike pattern, without doubling a unit whose
-      steady-state need is a measured 167 MB. Cost: 176 MB of additional
-      sum(memory_max) headroom, absorbed by re-deriving max_overcommit_ratio
-      below (1.63 -> 1.69) rather than shaving another unit to fit.
-
-      Re-derive again from an uncensored multi-day soak once available (the
-      same open item as I6853 below, never completed) -- tracked as a
-      follow-up on alpha-engine-config-I7804 for one full weekday's read-back.
-
-      2026-08-12: memory_high 160M -> 200M, memory_max UNCHANGED, sized from the
-      first UNCENSORED reading this unit has ever had. Caps were lifted to
-      600M/800M at runtime (`systemctl set-property --runtime`, reverted the
-      same session) and the service was sampled every 45s for ten minutes:
-
-        memory.current  oscillated 120-152 MiB
-        memory.peak     163 MiB, and STOPPED THERE
-        MemoryHigh evts  266 before, 266 after -- not one new throttle
-
-      Corroborated independently: one `build_index` pass run in isolation on
-      the box peaked at 159 MiB RSS (93.5s wall, 315 entities). Two methods,
-      four MiB apart.
-
-      SO IT IS NOT A LEAK, AND IT NEVER WAS. The working set is ~163 MiB and
-      the 2026-08-11 raise to 160M landed roughly three MiB under it -- which
-      is why "~2x the censored floor" re-pinned inside a day and read like
-      runaway growth. 200M clears the measured plateau by 37 MiB.
-
-      memory_max stays 224M deliberately: sum(memory_max) is what the box's
-      overcommit bound limits, and it had 49 MB of room, so this raise costs
-      NOTHING. 224M leaves the hard cap 61 MiB above the plateau.
-
-      The 163 MiB is the BUILDER, not the served index -- a full pass takes
-      93.5s against a 60s cadence, so the process is rebuilding 61% of the
-      time. Anyone sizing this cap is sizing that (alpha-engine-config-I7124).
-
-      Fleet monitoring console (nousergon/nousergon-console). Stdlib Python
-      server on loopback :5180; nginx is the sole ingress. Enabled on the box
-      without a budget row → box_health named it unmonitored (2026-08-04).
-      Enrolling here also regenerates the watchdog manifest port list and
-      applies the uniform Restart=/OOMPolicy=stop drop-in (the unit file still
-      carries the invalid OOMPolicy=restart literal — drop-in wins
-      alphabetically as 99-).
-
-      Raised 80M/112M -> 160M/224M on 2026-08-11 (alpha-engine-config-I6853),
-      after box_health reported 51 MemoryHigh events in one tick. MEASURED on
-      the box the same day, ~7h after a restart:
-        memory.current  82.4 MB      anon        78.3 MB
-        memory.peak     84.1 MB      throttled   562x, oom_kill 0
-        pressure        some avg300=0.05 (negligible stall)
-      The working set sits ABOVE its own 80 MiB soft cap and the box had
-      1601 MB available, so nothing about this was a resource shortage.
-
-      WHY THE OLD NUMBER WAS NEVER RIGHT: it was not measured. The note this
-      replaces said so out loud — "Caps match the unit file's MemoryMax=112M"
-      — and that 112M was itself an unmeasured literal written into the app's
-      own unit file before the console indexed anything. A cap derived from a
-      cap is not a budget. The denominator work of 2026-08-10/11 (population
-      166/166) grew the index this process holds, and a limit that was never
-      sized for a working set could not follow it.
-
-      WHY 160/224 AND NOT A TIGHTER FIT: 84.1 MB is a CENSORED reading —
-      memory.peak cannot exceed memory.high, so it reports the cap, not the
-      demand. Re-capping off it repeats I5237 exactly, where dashboard.service
-      was raised 210M -> 260M off a floor-read 202 and re-pinned within a day.
-      160M is ~2x the censored floor: enough that the NEXT reading is
-      uncensored and the real plateau becomes visible for the first time.
-      224M keeps soft at ~70% of hard, the box convention. Re-derive both from
-      an uncensored multi-day soak — see alpha-engine-config-I6853, which
-      closes on that measurement, not on this raise.
-
   # ── dev infrastructure ──────────────────────────────────────────────────
   - unit: litellm-proxy.service
     port: 8980
@@ -1465,6 +1350,137 @@ release_capped:
     owner: *praxis_caps
     oneshot: true
     reason: Praxis scheduler beat one-shot; caps rendered from the owner.
+  # nousergon-console (2026-12-22). The console moves from nousergon-console.service,
+  # which its own workflow pushed, to nousergon-console-serve.service, which
+  # nousergon_lib.host_deploy installs from the console release system-ops pins.
+  # Both units are declared mode, not `services:` and not live mode, because each
+  # must be admitted in every state of the cutover:
+  #   - serve is absent until the first host_deploy run. A `services:` row refuses
+  #     an absent application before the installer writes anything, and a live-mode
+  #     row refuses a missing unit; declared mode reserves 950M for it. Once
+  #     loaded it must carry exactly MemoryMax=950M in its own unit file
+  #     (nousergon-console console/host_units.py, with MemoryHigh=670M), or
+  #     admission refuses it by name.
+  #   - the legacy unit runs until that host_deploy run, then stays stopped and
+  #     disabled until the ops switch-off deletes it. A `services:` row refused it
+  #     once stopped. Here it is admitted at the MemoryMax of the
+  #     99-resource-limits.conf drop-in the installer rendered from its former
+  #     `services:` row. The installer renders only `services:`, so it leaves that
+  #     drop-in in place, and the orphan check counts it as owned by this row.
+  # Both rows keep their unit under box_health (RELEASE_CAPPED), and serve's port
+  # keeps 5180 in the HTTP liveness probe. Delete the legacy row with the ops
+  # switch-off. The measured history of the 670M/950M caps, carried from the
+  # former `services:` row:
+  #
+  # 2026-12-20 (automated, alpha-engine-config-I7291): 300M/400M ->
+  # 670M/950M. Derived, not estimated: memory.peak 399 MiB measured over
+  # 120.5 days of unit uptime, memory_max at 2.4x that peak and memory_high
+  # at 70% of max. If this number looks wrong, the measurement is the thing
+  # to argue with — see check_memory_budget.py's proposal block for why
+  # those multiples.
+  #
+  # 2026-08-21 (alpha-engine-config-I7804): memory_high 200M -> 300M,
+  # memory_max 224M -> 400M. This is the SAME unit box_health.sh flagged
+  # CENSORED once already (see the 2026-08-12 entry below) -- it just
+  # recurred. Read live off the cgroup at 22:03 UTC:
+  #
+  #   memory.current   182.2 MiB    memory.high (cap)  200.0 MiB
+  #   memory.peak      200.25 MiB   memory.max (cap)   224.0 MiB
+  #   memory.events    high=99, max=0, oom_kill=0
+  #   anon+swap        167.25 MiB (162.2 anon + 5.0 swap)
+  #   pressure         full avg300=0.00, total=366 ms cumulative
+  #
+  # peak has reached high, so 200.25 MiB is a CENSORED reading exactly like
+  # the 84.1 MiB one below -- it reports the cap, not the demand. The
+  # 30+-hour AlphaEngine/Host ServiceMemoryMiB series for this unit (the
+  # uncensored anon+swap instrument built for I7804/litellm) is flat at
+  # 167 MB the entire window, so steady state is not the problem; the 99
+  # high-throttle events and the pinned peak trace to this unit's own
+  # documented BUILDER spikes (below: "a full pass takes 93.5s against a
+  # 60s cadence, so the process is rebuilding 61% of the time") pushing
+  # transiently above 200 MiB, not a resident growth.
+  #
+  # DO NOT re-cap to just above 200 MiB -- that is the exact I5237/2026-08-12
+  # mistake repeating a second time on the same unit. Applying this unit's
+  # OWN stated rule ("~2x the censored floor: enough that the NEXT reading
+  # is uncensored") against the current censored pair: 300M/400M is 1.5x
+  # the prior 200M/224M, comfortably clear of both the 200.25 MiB observed
+  # peak and the builder-spike pattern, without doubling a unit whose
+  # steady-state need is a measured 167 MB. Cost: 176 MB of additional
+  # sum(memory_max) headroom, absorbed by re-deriving max_overcommit_ratio
+  # below (1.63 -> 1.69) rather than shaving another unit to fit.
+  #
+  # Re-derive again from an uncensored multi-day soak once available (the
+  # same open item as I6853 below, never completed) -- tracked as a
+  # follow-up on alpha-engine-config-I7804 for one full weekday's read-back.
+  #
+  # 2026-08-12: memory_high 160M -> 200M, memory_max UNCHANGED, sized from the
+  # first UNCENSORED reading this unit has ever had. Caps were lifted to
+  # 600M/800M at runtime (`systemctl set-property --runtime`, reverted the
+  # same session) and the service was sampled every 45s for ten minutes:
+  #
+  #   memory.current  oscillated 120-152 MiB
+  #   memory.peak     163 MiB, and STOPPED THERE
+  #   MemoryHigh evts  266 before, 266 after -- not one new throttle
+  #
+  # Corroborated independently: one `build_index` pass run in isolation on
+  # the box peaked at 159 MiB RSS (93.5s wall, 315 entities). Two methods,
+  # four MiB apart.
+  #
+  # SO IT IS NOT A LEAK, AND IT NEVER WAS. The working set is ~163 MiB and
+  # the 2026-08-11 raise to 160M landed roughly three MiB under it -- which
+  # is why "~2x the censored floor" re-pinned inside a day and read like
+  # runaway growth. 200M clears the measured plateau by 37 MiB.
+  #
+  # memory_max stays 224M deliberately: sum(memory_max) is what the box's
+  # overcommit bound limits, and it had 49 MB of room, so this raise costs
+  # NOTHING. 224M leaves the hard cap 61 MiB above the plateau.
+  #
+  # The 163 MiB is the BUILDER, not the served index -- a full pass takes
+  # 93.5s against a 60s cadence, so the process is rebuilding 61% of the
+  # time. Anyone sizing this cap is sizing that (alpha-engine-config-I7124).
+  #
+  # Fleet monitoring console (nousergon/nousergon-console). Stdlib Python
+  # server on loopback :5180; nginx is the sole ingress. Enabled on the box
+  # without a budget row → box_health named it unmonitored (2026-08-04).
+  # Enrolling here also regenerates the watchdog manifest port list and
+  # applies the uniform Restart=/OOMPolicy=stop drop-in (the unit file still
+  # carries the invalid OOMPolicy=restart literal — drop-in wins
+  # alphabetically as 99-).
+  #
+  # Raised 80M/112M -> 160M/224M on 2026-08-11 (alpha-engine-config-I6853),
+  # after box_health reported 51 MemoryHigh events in one tick. MEASURED on
+  # the box the same day, ~7h after a restart:
+  #   memory.current  82.4 MB      anon        78.3 MB
+  #   memory.peak     84.1 MB      throttled   562x, oom_kill 0
+  #   pressure        some avg300=0.05 (negligible stall)
+  # The working set sits ABOVE its own 80 MiB soft cap and the box had
+  # 1601 MB available, so nothing about this was a resource shortage.
+  #
+  # WHY THE OLD NUMBER WAS NEVER RIGHT: it was not measured. The note this
+  # replaces said so out loud — "Caps match the unit file's MemoryMax=112M"
+  # — and that 112M was itself an unmeasured literal written into the app's
+  # own unit file before the console indexed anything. A cap derived from a
+  # cap is not a budget. The denominator work of 2026-08-10/11 (population
+  # 166/166) grew the index this process holds, and a limit that was never
+  # sized for a working set could not follow it.
+  #
+  # WHY 160/224 AND NOT A TIGHTER FIT: 84.1 MB is a CENSORED reading —
+  # memory.peak cannot exceed memory.high, so it reports the cap, not the
+  # demand. Re-capping off it repeats I5237 exactly, where dashboard.service
+  # was raised 210M -> 260M off a floor-read 202 and re-pinned within a day.
+  # 160M is ~2x the censored floor: enough that the NEXT reading is
+  # uncensored and the real plateau becomes visible for the first time.
+  # 224M keeps soft at ~70% of hard, the box convention. Re-derive both from
+  # an uncensored multi-day soak — see alpha-engine-config-I6853, which
+  # closes on that measurement, not on this raise.
+  - unit: nousergon-console-serve.service
+    memory_max: 950M
+    port: 5180
+    reason: nousergon-console under host_deploy; MemoryMax set by the pinned console release unit file.
+  - unit: nousergon-console.service
+    memory_max: 950M
+    reason: Legacy nousergon-console unit until the ops switch-off; MemoryMax set by its installed 99-resource-limits.conf drop-in.
 
 # ── Observed, deliberately uncapped (alpha-engine-config-I5276) ───────────
 #

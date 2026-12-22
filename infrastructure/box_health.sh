@@ -180,7 +180,8 @@ MANIFEST="/etc/alpha-engine/box-services.conf"
 # it always has — never a silent regression to no coverage.
 declare -A SERVICE_PORT=()
 declare -A SERVICE_HEALTH_PATH=()
-# Empty unless the manifest names them (a manifest from an older generator).
+# Empty when a manifest from an older generator does not name them. The
+# fallback below lists budget.yaml's, as it lists its services and ports.
 RELEASE_CAPPED=()
 if [ -r "$MANIFEST" ]; then
     # shellcheck source=/dev/null
@@ -196,9 +197,11 @@ else
               crucible-dash-web.service litellm-proxy.service llm-egress-proxy.service \
               llm-egress-proxy-anthropic.service \
               telos-web.service vires.service mnemon.service nousergon-auth.service \
-              nousergon-console-serve.service nginx.service)
+              nginx.service)
+    RELEASE_CAPPED=(ne-native-router.service ne-native-proxy.service ne-native-egress-bridge.service \
+                    nous-ergon-gen.service praxis.service praxis-deploy.service praxis-beat.service \
+                    nousergon-console-serve.service nousergon-console.service)
     PORTS=(8502 8503 8505 8000 3003 8506 3002 3001 8530 4100 5180 8980 8990 8971 443)
-    EXPECTED_SERVICE_COUNT=15
     SERVICE_PORT=(
         [nous-ergon-live.service]=8502 [mnemon.service]=8503 [signal.service]=8505
         [metron-api.service]=8000 [metron-dash-web.service]=3003
