@@ -1387,7 +1387,8 @@ timer_jobs:
 # out of the T1-1 aggregate.
 #
 # What this class does instead (check_memory_budget.py / systemd_memory.py):
-#   - counts each memory_max in the T1-1 aggregate, installed or not;
+#   - counts each memory_max in the T1-1 aggregate, installed or not (live-mode
+#     rows, below, count their loaded MemoryMax instead);
 #   - refuses admission unless a loaded unit's MemoryMax equals memory_max
 #     exactly (a missing, `infinity` or different value refuses, and so does a
 #     unit systemd cannot report); a unit systemd reports not-found holds no
@@ -1401,6 +1402,8 @@ timer_jobs:
 # templates (native-router, ne-native-proxy, ne-native-egress-bridge,
 # teammates/gen .service.example) set no MemorySwapMax, so none is declared or
 # checked here. Change a cap only with the release that carries it.
+# These four rows still carry their numbers; moving them to live mode (below)
+# is crucible-dashboard#1083.
 #
 # `stand_in:` names the Gen qualification drill's transient substitute for a unit
 # (`<prefix><12 hex run id>.service`, nous-ergon-ops
@@ -1428,15 +1431,23 @@ release_capped:
     memory_max: 384M
     reason: Gen standalone Slack teammate; MemoryMax set by the pinned Gen release unit file.
     stand_in: ne-qualify-gen-
-  # Praxis's always-on worker (2026-12-07). Until then praxis-run.service was a one-shot
-  # in nebatch.slice; an always-on service may not be a batch member, so its cap moves
-  # here. 2G is the MemoryMax its unit already ran under, unchanged: the unit file is
-  # installed only by the pinned Praxis install (nous-ergon-ops install-praxis.sh), whose
-  # install id binds the unit bytes. It runs the worker supervisor and its parallel
-  # claim slots, with their Git and check children, inside that one cap.
-  - unit: praxis-run.service
-    memory_max: 2G
-    reason: Praxis always-on worker; MemoryMax set by the pinned Praxis install's unit file.
+  # Praxis, live mode: no number here. The cap's one home is the Praxis config
+  # (`owner`), rendered into each unit file as MemoryHigh/MemoryMax. Admission
+  # reads the loaded values every run, refuses a missing, unparsable or
+  # `infinity` MemoryMax or MemoryHigh, a unit systemd cannot load and
+  # NeedDaemonReload=yes, and reserves the loaded MemoryMax: the worker in the
+  # T1-1 sum, the two one-shots in batch headroom whether running or not.
+  - unit: praxis.service
+    owner: system-ops praxis/config.yaml deploy.caps
+    reason: Praxis always-on worker; MemoryHigh/MemoryMax rendered into its unit file from the owner.
+  - unit: praxis-deploy.service
+    owner: system-ops praxis/config.yaml deploy.caps
+    oneshot: true
+    reason: Praxis release deploy one-shot (build, render, activate); caps rendered from the owner.
+  - unit: praxis-beat.service
+    owner: system-ops praxis/config.yaml deploy.caps
+    oneshot: true
+    reason: Praxis scheduler beat one-shot; caps rendered from the owner.
 
 # ── Observed, deliberately uncapped (alpha-engine-config-I5276) ───────────
 #

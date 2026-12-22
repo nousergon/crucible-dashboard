@@ -589,7 +589,8 @@ def systemd_double(tmp_path, environment, monkeypatch, *, listed_extra=(), insta
                 f"Id={item.unit}\nNames={' '.join(item.names)}\nLoadState={item.load}\n"
                 f"ActiveState={item.active}\nType={item.kind}\nControlGroup={item.group}\n"
                 f"UnitFileState={item.enablement}\nMemoryMax={item.memory_max}\n"
-                f"Slice={item.slice_unit}\nMainPID={item.main_pid}"
+                f"Slice={item.slice_unit}\nMainPID={item.main_pid}\n"
+                f"MemoryHigh={item.memory_high}\nNeedDaemonReload={item.need_daemon_reload}"
             )
         return "\n\n".join(output)
 
@@ -806,3 +807,81 @@ def test_undeclared_cgroup_appearing_in_the_slice_still_refuses(environment, tmp
     snapshot = reconcile(environment, tmp_path)
     assert any("children changed" in item for item in snapshot.findings)
     assert budget.admission_findings(SPEC, snapshot, 500)
+
+
+# ── Live-mode release-capped one-shots reserve their loaded cap in batch headroom ─
+ONESHOT = "deploy.service"
+LIVE_SPEC = {**SPEC, "release_capped": [{
+    "unit": ONESHOT, "owner": "release config deploy.caps", "oneshot": True,
+    "reason": "release deploy one-shot; caps set by its unit file"}]}
+
+
+def live_oneshot(maximum=100, *, active="inactive", path=""):
+    return replace(service(ONESHOT, path, slice_unit="system.slice", active=active),
+                   memory_max=maximum if isinstance(maximum, str) else str(maximum * MIB),
+                   memory_high=str(80 * MIB), need_daemon_reload="no")
+
+
+def test_live_oneshot_cap_enters_batch_required(environment, tmp_path):
+    """A live row has no number in the budget; without its loaded cap in `required`
+    a running deploy build could take headroom the batch check never counted."""
+    root, services, meminfo = environment
+    cgroup(root, "/deploy.service", anon=4, swap=0, pids="77")
+    services[ONESHOT] = live_oneshot(active="active", path="/deploy.service")
+    snapshot = reconcile(environment, tmp_path, spec=LIVE_SPEC)
+    assert snapshot.rows[ONESHOT].classification == "release-capped"
+    assert budget.batch_capacity(LIVE_SPEC, snapshot, 500).required_bytes == (160 + 100) * MIB
+    assert budget.memory_sample(LIVE_SPEC, snapshot, meminfo)["batch_memory"]["required_mib"] == 260
+    assert budget.admission_findings(LIVE_SPEC, snapshot, 500) == []
+
+
+def test_inactive_loaded_oneshot_reserves(environment, tmp_path):
+    """Its timer can start it at any moment, so between runs it still reserves."""
+    _, services, _ = environment
+    services[ONESHOT] = live_oneshot()
+    snapshot = reconcile(environment, tmp_path, spec=LIVE_SPEC)
+    assert snapshot.rows[ONESHOT].state == "between-runs"
+    assert budget.batch_capacity(LIVE_SPEC, snapshot, 500).required_bytes == (160 + 100) * MIB
+
+
+def test_live_oneshot_cap_over_headroom_refuses(environment, tmp_path):
+    _, services, meminfo = environment
+    services[ONESHOT] = live_oneshot(200)
+    snapshot = reconcile(environment, tmp_path, spec=LIVE_SPEC)
+    expected = "timer-job caps total 360 MiB against at most 335 MiB"
+    assert any(expected in f for f in budget.admission_findings(LIVE_SPEC, snapshot, 500))
+    assert any(expected in f for f in budget.memory_sample(LIVE_SPEC, snapshot, meminfo)["admission_findings"])
+
+
+def test_live_oneshot_unknown_cap_leaves_batch_required_unknown(environment, tmp_path):
+    _, services, _ = environment
+    services[ONESHOT] = live_oneshot("infinity")
+    snapshot = reconcile(environment, tmp_path, spec=LIVE_SPEC)
+    capacity = budget.batch_capacity(LIVE_SPEC, snapshot, 500)
+    assert capacity.required_bytes is None
+    assert f"release cap unknown: {ONESHOT} (one-shot), so batch headroom cannot be verified" in capacity.findings
+
+
+def test_infinity_live_cap_breaches_in_preflight_installed_and_sample(environment, tmp_path, monkeypatch, capsys):
+    """One code path: the real systemctl parsing, then each mode's verdict. A stopped
+    one-shot at infinity holds no memory, so only this rule can catch it."""
+    _, services, _ = environment
+    services[ONESHOT] = live_oneshot("infinity")
+    args = systemd_double(tmp_path, environment, monkeypatch)
+    (tmp_path / "budget.yaml").write_text(yaml.safe_dump(LIVE_SPEC))
+    props = {"MemoryHigh": str(100 * MIB), "MemoryMax": str(140 * MIB),
+             "ActiveEnterTimestampMonotonic": "0", "ActiveState": "active"}
+    monkeypatch.setattr(budget, "systemd_show", lambda _unit, prop: props[prop])
+    monkeypatch.setattr(budget, "update_peak_marks", lambda *a: None)
+    monkeypatch.setattr(budget, "_DROPIN_ROOT", tmp_path / "dropins")
+    reason = f"{ONESHOT}: loaded MemoryMax is infinity; its unit file must set a finite cap"
+    for mode in ("--preflight", "--sample", "--installed"):
+        monkeypatch.setattr("sys.argv", [*args, mode])
+        result = budget.main()
+        output = capsys.readouterr()
+        if mode == "--sample":
+            assert reason in json.loads(output.out)["admission_findings"]
+        elif mode == "--preflight":
+            assert result == 1 and f"memory admission refused: {reason}" in output.err
+        else:
+            assert result == 1 and f"BREACH: release cap unknown: {reason}" in output.err

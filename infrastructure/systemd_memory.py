@@ -26,6 +26,7 @@ _UNIT = re.compile(r"[A-Za-z0-9_.@:\\\\-]+\.service", re.ASCII)
 _PROPERTIES = (
     "Id", "Names", "LoadState", "ActiveState", "Type", "ControlGroup",
     "UnitFileState", "MemoryMax", "MainPID", "SubState", "FragmentPath", "TriggeredBy", "Slice",
+    "MemoryHigh", "NeedDaemonReload",
 )
 _SLICE_LIMITS = (
     ("MemoryHigh", "memory.high"),
@@ -99,14 +100,20 @@ class ClassifiedUnit(UnitName):
 
 
 class _ReleaseCappedOptions(TypedDict, total=False):
+    #: Declared mode: the cap the release unit file must carry, exactly.
+    memory_max: str
     #: Unit-name prefix of the release's qualification-drill stand-ins for this unit
-    #: (`<prefix><12 hex run id>.service`). See release_stand_ins().
+    #: (`<prefix><12 hex run id>.service`). See release_stand_ins(). Declared mode only.
     stand_in: str
+    #: Live mode: where the cap is set. The row carries no number; the loaded
+    #: MemoryMax is read and reserved. See release_cap_bytes().
+    owner: str
+    #: Live mode: a one-shot, reserved in batch headroom rather than in T1-1.
+    oneshot: bool
 
 
 class ReleaseCappedUnit(ClassifiedUnit, _ReleaseCappedOptions):
     """A unit whose MemoryMax a pinned release owns, not install-resource-limits.sh."""
-    memory_max: str
 
 
 class _ObservationOptions(TypedDict, total=False):
@@ -144,6 +151,8 @@ class Service:
     fragment: str = ""
     triggered_by: frozenset[str] = frozenset()
     slice_unit: str = ""
+    memory_high: str = ""
+    need_daemon_reload: str = ""
 
 
 @dataclass(frozen=True)
@@ -198,6 +207,11 @@ class Snapshot:
     batch_profile_error: str | None = None
     batch_groups: dict[str, BatchObservation] = field(default_factory=dict)
     admission_cuts: tuple[AdmissionCut, ...] = ()
+    #: Live-mode release_capped units whose loaded MemoryMax passed every check,
+    #: in bytes. A live row missing here has no known cap to reserve.
+    live_release_caps: dict[str, int] = field(default_factory=dict)
+    #: Live-mode release_capped units refused by those checks, with the reason.
+    live_release_problems: dict[str, str] = field(default_factory=dict)
 
     def observation(self, name: str) -> Observation | None:
         return self.rows.get(self.aliases.get(name, name))
@@ -361,6 +375,7 @@ def _live_services(
             values.get("UnitFileState", ""), values.get("MemoryMax", ""),
             int(raw_pid), values.get("SubState", ""), values.get("FragmentPath", ""),
             frozenset(values.get("TriggeredBy", "").split()), values.get("Slice", ""),
+            values.get("MemoryHigh", ""), values.get("NeedDaemonReload", ""),
         )
         for alias in aliases:
             if alias in services and services[alias] != service:
@@ -681,16 +696,52 @@ def _unowned_cgroups(
     return inventory
 
 
-def release_cap_bytes(entry: ReleaseCappedUnit) -> int:
-    """Parse a declared release cap. Anything but a finite size is refused."""
+_RELEASE_KEYS = frozenset(_ReleaseCappedOptions.__annotations__) | {"unit", "reason"}
+_LIVE_ONLY = frozenset({"owner", "oneshot"})
+
+
+def release_cap_bytes(entry: ReleaseCappedUnit) -> int | None:
+    """Validate one `release_capped:` row and return its declared cap.
+
+    Two modes, told apart by `owner`:
+      - declared: no owner; a finite memory_max the loaded unit must equal.
+      - live: an owner and no number. The unit file is the one home of the cap,
+        so the loaded MemoryMax is read and reserved; returns None.
+    A live row carrying a number or a stand_in (two homes for one cap), an
+    unknown key, or a non-boolean `oneshot` is refused.
+    """
+    unit = entry.get("unit")
+    unknown = sorted(set(entry) - _RELEASE_KEYS)
+    if unknown:
+        raise ValueError(f"release-capped: {unit!r} has unsupported keys {unknown}")
+    if "owner" in entry:
+        owner = cast(object, entry["owner"])  # YAML: checked, not trusted
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError(f"release-capped: {unit!r} owner must name where the cap is set")
+        numbers = sorted(set(entry) & {"memory_max", "stand_in"})
+        if numbers:
+            raise ValueError(f"release-capped: live-mode {unit!r} reads its cap from its owner; "
+                             f"remove {numbers}")
+        if "oneshot" in entry and cast(object, entry["oneshot"]) is not True:
+            raise ValueError(f"release-capped: {unit!r} oneshot must be true or absent")
+        return None
+    if _LIVE_ONLY & set(entry):
+        raise ValueError(f"release-capped: {unit!r} oneshot is a live-mode key; declare an owner")
     match = _SIZE.fullmatch(str(entry.get("memory_max", "")).strip())
     if match is None:
-        raise ValueError(f"release-capped: {entry.get('unit')!r} needs a finite memory_max")
+        raise ValueError(f"release-capped: {unit!r} needs a finite memory_max or an owner")
     return int(match.group(1)) * _SIZE_UNITS[match.group(2)]
 
 
-def release_capped_caps(spec: ObservationSpec) -> dict[str, int]:
+def release_capped_caps(spec: ObservationSpec) -> dict[str, int | None]:
+    """Every release-capped unit's declared cap; None for a live-mode row."""
     return {entry["unit"]: release_cap_bytes(entry) for entry in spec.get("release_capped") or []}
+
+
+def live_release_oneshots(spec: ObservationSpec) -> set[str]:
+    """Live-mode one-shots: reserved in batch headroom, not in the T1-1 sum."""
+    return {entry["unit"] for entry in spec.get("release_capped") or []
+            if release_cap_bytes(entry) is None and entry.get("oneshot")}
 
 
 _STAND_IN_PREFIX = re.compile(r"[A-Za-z0-9_.-]+-")
@@ -713,6 +764,7 @@ def release_stand_ins(spec: ObservationSpec) -> list[tuple[re.Pattern[str], str]
     """
     found: list[tuple[re.Pattern[str], str]] = []
     for entry in spec.get("release_capped") or []:
+        release_cap_bytes(entry)  # a live row carrying a stand_in refuses here
         prefix = cast(object, entry.get("stand_in"))  # YAML: checked, not trusted
         if prefix is None:
             continue
@@ -731,14 +783,45 @@ def _stand_in_problem(production: Service | None, unit: str) -> str | None:
     return None
 
 
-def _release_cap_problem(service: Service, declared: int, live: bool) -> str | None:
+_FINITE_BYTES = re.compile(r"[1-9][0-9]*", re.ASCII)
+
+
+def _shown(raw: str) -> str:
+    """Name a rejected systemd value by its kind, never by the value itself."""
+    return "missing" if not raw else "infinity" if raw == "infinity" else "unparsable"
+
+
+def _live_cap_problem(service: Service) -> str | None:
+    """Name why a live-mode unit's loaded caps cannot be reserved.
+
+    Fail closed: a unit systemd cannot load, a MemoryMax or MemoryHigh that is
+    missing, unparsable or `infinity`, or a unit file changed on disk since the
+    last daemon-reload (NeedDaemonReload not `no`) leaves the cap unknown.
+    """
+    if service.load != "loaded":
+        return (f"LoadState {service.load or 'unknown'}, so the MemoryMax its unit file "
+                f"sets is unknown and cannot be reserved")
+    for prop, raw in (("MemoryMax", service.memory_max), ("MemoryHigh", service.memory_high)):
+        if not _FINITE_BYTES.fullmatch(raw):
+            return f"loaded {prop} is {_shown(raw)}; its unit file must set a finite cap"
+    if service.need_daemon_reload != "no":
+        state = "yes" if service.need_daemon_reload == "yes" else _shown(service.need_daemon_reload)
+        return f"NeedDaemonReload is {state}, so the loaded caps may not be its unit file's"
+    return None
+
+
+def _release_cap_problem(service: Service, declared: int | None, live: bool) -> str | None:
     """Name why a release-capped unit's loaded MemoryMax cannot be admitted.
 
-    The release unit file is the only place the cap is set. A loaded unit must
-    report exactly the declared bytes; anything else, including a missing or
-    `infinity` value, is refused. A unit systemd does not know (not installed
-    yet) holds no memory and its declared cap is still reserved by the caller.
+    The release unit file is the only place the cap is set. A live-mode row
+    (declared None) is checked by _live_cap_problem(). A declared-mode loaded
+    unit must report exactly the declared bytes; anything else, including a
+    missing or `infinity` value, is refused. A declared-mode unit systemd does
+    not know (not installed yet) holds no memory and its declared cap is still
+    reserved by the caller.
     """
+    if declared is None:
+        return _live_cap_problem(service)
     if service.load == "not-found" or (service.load == "masked" and not live):
         return ("running without a loaded unit file, so its release MemoryMax is unknown"
                 if live else None)
@@ -1032,6 +1115,8 @@ def reconcile(
     mandatory = {unit for unit, (category, _) in classes.items() if category in _MANDATORY_CLASSES}
     release_caps = release_capped_caps(spec)
     stand_ins = release_stand_ins(spec)
+    live_release_caps: dict[str, int] = {}
+    live_release_problems: dict[str, str] = {}
     mandatory.update(unit for unit in pauses if unit.endswith(".service"))
     for unit in sorted(mandatory | unique.keys()):
         service = services.get(unit)
@@ -1120,6 +1205,11 @@ def reconcile(
             problem = _release_cap_problem(service, release_caps[capped], live)
             if problem is None and stand_in_for is not None:
                 problem = _stand_in_problem(services.get(stand_in_for), stand_in_for)
+            if release_caps[capped] is None:
+                if problem is None:
+                    live_release_caps[unit] = int(service.memory_max)
+                else:
+                    live_release_problems[unit] = problem
             if problem is not None:
                 admission_findings.append(f"{unit}: {problem}")
                 if live:
@@ -1156,6 +1246,7 @@ def reconcile(
         datetime.now(timezone.utc).isoformat(), rows, paths, list(dict.fromkeys(findings)),
         admission_findings, aliases, profile, batch_groups=batch_groups,
         admission_cuts=tuple(cut for cut in (first, last) if cut is not None),
+        live_release_caps=live_release_caps, live_release_problems=live_release_problems,
     )
 
 

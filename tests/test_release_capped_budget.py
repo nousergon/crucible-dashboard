@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import re
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -189,8 +191,11 @@ def test_committed_caps_are_the_ruled_gen_caps():
         "ne-native-proxy.service": 256 * MIB,
         "ne-native-egress-bridge.service": 32 * MIB,
         "nous-ergon-gen.service": 384 * MIB,
-        # Not Gen: Praxis's always-on worker, at the 2G MemoryMax its pinned unit file sets.
-        "praxis-run.service": 2048 * MIB,
+        # Not Gen: Praxis's units are live mode. Their caps' one home is the Praxis
+        # config, so the budget carries no number for them.
+        "praxis.service": None,
+        "praxis-deploy.service": None,
+        "praxis-beat.service": None,
     }
 
 
@@ -201,8 +206,9 @@ def test_committed_budget_fits_the_resized_box_with_gen():
     ram = 7739
     ceiling = int(ram * (1 - float(declared["reserve_fraction"]))) * MIB
     limit = int(ceiling * float(declared["max_overcommit_ratio"]))
+    # Live-mode rows have no number off-box; on-box admission reserves their loaded caps.
     total = (sum(budget.parse_bytes(s["memory_max"]) for s in declared["services"])
-             + sum(memory.release_capped_caps(declared).values()))
+             + sum(cap for cap in memory.release_capped_caps(declared).values() if cap is not None))
     assert total <= limit
 
 
@@ -274,3 +280,128 @@ def test_committed_gen_units_declare_their_drill_stand_ins():
         "ne-native-egress-bridge.service": r"ne\-qualify\-bridge\-[0-9a-f]{12}\.service",
         "nous-ergon-gen.service": r"ne\-qualify\-gen\-[0-9a-f]{12}\.service",
     }
+
+
+# ── Live mode: the cap's one home is the unit's own config (Praxis) ─────────
+WORKER = "worker.service"
+OWNER = "release config deploy.caps"
+
+
+def live_spec(*rows):
+    return {**spec("30M"), "release_capped": [
+        {"unit": WORKER, "owner": OWNER, "reason": "cap set by its unit file"}, *rows]}
+
+
+def live_worker(root, maximum=str(60 * MIB), *, high=str(50 * MIB), reload="no", state="active"):
+    group = ""
+    if state == "active":
+        cgroup(root, "/worker.service")
+        group = "/worker.service"
+    return replace(service(WORKER, group, state=state, maximum=maximum),
+                   memory_high=high, need_daemon_reload=reload)
+
+
+def admit_live(root, declared_spec, worker):
+    services = {APP: service(APP, "/app.service"), WORKER: worker}
+    snapshot = memory.reconcile(declared_spec, services, {}, root)
+    return snapshot, budget.admission_findings(declared_spec, snapshot, 200)
+
+
+def test_t1_1_includes_the_live_worker_cap(root):
+    """The budget carries no number for a live row, so the T1-1 sum must take the
+    loaded MemoryMax; summing nothing would admit a worker that does not fit."""
+    snapshot, findings = admit_live(root, live_spec(), live_worker(root, str(20 * MIB)))
+    assert findings == [] and snapshot.live_release_caps == {WORKER: 20 * MIB}
+    # 100M service + 30M Gen + 20M worker = 150 MiB > 136 MiB
+    _, findings = admit_live(root, {**live_spec(), "release_capped": live_spec()["release_capped"][:1]},
+                             live_worker(root, str(40 * MIB)))
+    assert findings == ["aggregated application, release-capped and retained resume caps exceed 136 MiB (T1-1)"]
+
+
+def test_live_memory_high_missing_refuses(root):
+    """A unit file that sets MemoryMax but no MemoryHigh has no reclaim window."""
+    snapshot, findings = admit_live(root, live_spec(), live_worker(root, high="infinity"))
+    expected = f"{WORKER}: loaded MemoryHigh is infinity; its unit file must set a finite cap"
+    assert expected in findings and expected in snapshot.findings
+    _, findings = admit_live(root, live_spec(), live_worker(root, high=""))
+    assert f"{WORKER}: loaded MemoryHigh is missing; its unit file must set a finite cap" in findings
+
+
+@pytest.mark.parametrize("maximum,shown", [("infinity", "infinity"), ("", "missing"), ("2G", "unparsable"),
+                                           ("0", "unparsable")])
+def test_live_memory_max_unknown_refuses_without_echoing_the_value(root, maximum, shown):
+    _, findings = admit_live(root, live_spec(), live_worker(root, maximum))
+    assert f"{WORKER}: loaded MemoryMax is {shown}; its unit file must set a finite cap" in findings
+    assert not any(maximum and maximum != "infinity" and maximum in f for f in findings)
+
+
+@pytest.mark.parametrize("reload,shown", [("yes", "yes"), ("", "missing"), ("maybe", "unparsable")])
+def test_need_daemon_reload_refuses_a_live_cap(root, reload, shown):
+    """Between a release's link swap and its daemon-reload the loaded cap is not
+    the unit file's; reserving it would reserve a stale number."""
+    snapshot, findings = admit_live(root, live_spec(), live_worker(root, reload=reload))
+    assert f"{WORKER}: NeedDaemonReload is {shown}, so the loaded caps may not be its unit file's" in findings
+    assert WORKER not in snapshot.live_release_caps
+
+
+@pytest.mark.parametrize("load", ["not-found", "masked", "error"])
+def test_live_unit_systemd_cannot_load_refuses(root, load):
+    """No declared number to fall back on: an unloaded live unit reserves nothing, so it refuses."""
+    _, findings = admit_live(root, live_spec(), replace(live_worker(root, state="inactive"), load=load))
+    assert any(f.startswith(f"{WORKER}: LoadState {load}, so the MemoryMax") for f in findings)
+
+
+@pytest.mark.parametrize("extra", [{"memory_max": "2G"}, {"memory_max": "infinity"}])
+def test_live_mode_row_with_numbers_refused(extra):
+    """Two homes for one cap: the number here would drift from the owner's."""
+    declared = live_spec()
+    declared["release_capped"][0].update(extra)
+    with pytest.raises(ValueError, match="live-mode"):
+        memory._declared_classes(declared)
+
+
+def test_live_row_with_stand_in_refused():
+    """reconcile() admits a stand-in at its unit's declared cap; a live row has none."""
+    declared = live_spec()
+    declared["release_capped"][0]["stand_in"] = "worker-qualify-"
+    with pytest.raises(ValueError, match="live-mode"):
+        memory._declared_classes(declared)
+    with pytest.raises(ValueError, match="live-mode"):
+        memory.release_stand_ins(declared)
+
+
+@pytest.mark.parametrize("row", [
+    {"unit": WORKER, "owner": OWNER, "reason": "r", "oneshot": "yes"},
+    {"unit": WORKER, "owner": "", "reason": "r"},
+    {"unit": WORKER, "memory_max": "30M", "reason": "r", "oneshot": True},
+    {"unit": WORKER, "owner": OWNER, "reason": "r", "memory_high": "1G"},
+])
+def test_malformed_live_declaration_refuses(row):
+    with pytest.raises(ValueError):
+        memory._declared_classes({**spec(), "release_capped": [row]})
+
+
+def test_installed_check_sums_the_live_worker_cap_and_breaches_on_unknown(root, monkeypatch, capsys):
+    args = argparse.Namespace(quiet=True, emit_check=False, dry_run=False, meminfo=None)
+    monkeypatch.setattr(budget, "live_ram_mb", lambda _meminfo: 200)
+    monkeypatch.setattr(budget, "systemd_show", lambda _unit, prop: str(100 * MIB))
+    monkeypatch.setattr(budget, "update_peak_marks", lambda *a: None)
+    monkeypatch.setattr(budget, "orphan_dropins", lambda *a: [])
+    monkeypatch.setattr(budget, "steady_state_mb", lambda *a: (0, [], []))
+    monkeypatch.setattr(budget, "approaching_the_cap", lambda *a: None)
+    monkeypatch.setattr(budget, "over_provisioned", lambda *a: None)
+    monkeypatch.setattr(budget, "unit_uptime_days", lambda *a: 0)
+    monkeypatch.setattr(budget, "swap_total_mb", lambda *a: 0)
+    declared = {**live_spec(), "release_capped": live_spec()["release_capped"][:1]}
+    snapshot, _ = admit_live(root, declared, live_worker(root, str(40 * MIB)))
+    assert budget.check_budget(args, declared, snapshot, {}) == 1
+    err = capsys.readouterr().err
+    assert "BREACH: aggregate MemoryMax 140 MB" in err  # 100M service + 40M live worker > 136M
+    # Stopped, so it holds no memory and is no population finding: still a breach.
+    shutil.rmtree(root / "worker.service")
+    snapshot, _ = admit_live(root, declared, live_worker(root, "infinity", state="inactive"))
+    assert snapshot.findings == []
+    assert budget.check_budget(args, declared, snapshot, {}) == 1
+    err = capsys.readouterr().err
+    assert f"BREACH: release cap unknown: {WORKER}: loaded MemoryMax is infinity" in err
+    assert "release-cap-unknown" in err

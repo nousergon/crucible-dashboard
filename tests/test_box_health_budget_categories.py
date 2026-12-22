@@ -73,6 +73,8 @@ BOX_HEALTH = (REPO_ROOT / "infrastructure" / "box_health.sh").read_text()
          "steady-state-overcommit"),
         ("timer-job caps total 900 MB against 400 MB of headroom",
          "timer-job-headroom"),
+        ("release cap unknown: praxis.service: NeedDaemonReload is yes",
+         "release-cap-unknown"),
     ],
 )
 def test_every_vocabulary_row_is_reachable(line, expected):
