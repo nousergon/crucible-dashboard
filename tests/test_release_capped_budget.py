@@ -200,6 +200,10 @@ def test_committed_caps_are_the_ruled_gen_caps():
         "praxis.service": None,
         "praxis-deploy.service": None,
         "praxis-beat.service": None,
+        # Healthchecks pings: live mode, caps set by system-ops unit files.
+        "healthchecks-ok@praxis-beat.service": None,
+        "healthchecks-ok@praxis-deploy.service": None,
+        "healthchecks-test.service": None,
     }
 
 
