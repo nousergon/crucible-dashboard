@@ -84,7 +84,8 @@ if __name__ == "__main__" and not __package__:
     from batch_memory import BATCH_PROFILE, MIB, BatchProfile, load_batch_profile
     from systemd_memory import (
         CGROUP_ROOT, BatchObservation, BudgetedUnit, MemoryBudget, ObservationSpec,
-        Snapshot, capture, cgroup_path, release_capped_caps, service_names,
+        CapVerdict, Snapshot, capture, cgroup_path, live_release_oneshots, release_capped_caps,
+        service_names,
     )
     from workload_pauses import (
         WorkloadPause, load_workload_pauses,
@@ -93,7 +94,8 @@ else:
     from infrastructure.batch_memory import BATCH_PROFILE, MIB, BatchProfile, load_batch_profile
     from infrastructure.systemd_memory import (
         CGROUP_ROOT, BatchObservation, BudgetedUnit, MemoryBudget, ObservationSpec,
-        Snapshot, capture, cgroup_path, release_capped_caps, service_names,
+        CapVerdict, Snapshot, capture, cgroup_path, live_release_oneshots, release_capped_caps,
+        service_names,
     )
     from infrastructure.workload_pauses import (
         WorkloadPause, load_workload_pauses,
@@ -1618,6 +1620,7 @@ _FINDING_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("aggregate MemoryMax", "aggregate-overcommit"),
     ("steady-state working set", "steady-state-overcommit"),
     ("timer-job caps total", "timer-job-headroom"),
+    ("release cap unknown", "release-cap-unknown"),
 )
 
 
@@ -1796,6 +1799,55 @@ def maintenance_findings(
     return problems
 
 
+class ReleaseReservation(NamedTuple):
+    """What each release-capped unit reserves. One reader for every mode."""
+    steady: dict[str, int]  # counted in the T1-1 sum
+    oneshot: dict[str, int]  # live-mode one-shots, counted in batch `required`
+    unknown: set[str]  # live-mode units with no admitted cap: nothing to reserve
+    problems: list[str]  # every refused release_cap_verdict(), as its finding
+
+
+def release_reservation(spec: ObservationSpec, snapshot: Snapshot | None) -> ReleaseReservation:
+    """Read release_cap_verdict()'s results (Snapshot.release_caps), nothing else.
+
+    Declared-mode rows reserve their declared cap. Live-mode rows reserve the
+    cap their verdict admitted, whatever the unit's run state, so a stopped or
+    paused one-shot reserves too. Every refused verdict is a problem. Without
+    a snapshot (--declared) a live row has no value and is left out; the
+    caller lists it as read on-box."""
+    steady: dict[str, int] = {}
+    oneshot: dict[str, int] = {}
+    unknown: set[str] = set()
+    problems: list[str] = []
+    oneshots = live_release_oneshots(spec)
+    for unit, declared in release_capped_caps(spec).items():
+        if declared is not None:
+            steady[unit] = declared
+        elif snapshot is not None:
+            verdict = snapshot.release_caps.get(unit)
+            if verdict is None or verdict.bytes is None:
+                unknown.add(unit)
+                if verdict is None:
+                    problems.append(CapVerdict(unit, None, "not_loaded", "systemd inventory").finding)
+            else:
+                (oneshot if unit in oneshots else steady)[unit] = verdict.bytes
+    if snapshot is not None:
+        problems += [verdict.finding for verdict in snapshot.release_caps.values() if not verdict.ok]
+    return ReleaseReservation(steady, oneshot, unknown, problems)
+
+
+def _unknown_oneshot(unit: str) -> str:
+    return f"release cap unknown: {unit}: one-shot cap: batch headroom unverified"
+
+
+def _checks_batch(spec: ObservationSpec, snapshot: Snapshot | None) -> bool:
+    """Batch headroom is evaluated for a batch profile, timer jobs or live one-shots."""
+    return snapshot is not None and (
+        snapshot.batch_profile is not None or snapshot.batch_profile_error is not None
+        or bool(spec.get("timer_jobs")) or bool(live_release_oneshots(spec))
+    )
+
+
 class BatchCapacity(NamedTuple):
     reserved_mib: int | None
     required_bytes: int | None
@@ -1837,6 +1889,15 @@ def batch_capacity(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int | None) -
                 findings.append(f"{unit} (timer job): MemoryMax drift under the batch slice")
         elif required is not None:
             required += max(proposed, cap)
+    # Live-mode one-shots reserve their loaded cap on top of everything else,
+    # running or not: a timer can start them at any moment.
+    release = release_reservation(spec, snapshot)
+    for unit in sorted(release.unknown):
+        if unit in live_release_oneshots(spec):
+            findings.append(_unknown_oneshot(unit))
+            required = None
+    if required is not None:
+        required += sum(release.oneshot.values())
 
     headroom = None
     if ram_mb is None:
@@ -1884,12 +1945,20 @@ def admission_findings(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int) -> l
     has_profile = snapshot.batch_profile is not None or snapshot.batch_profile_error is not None
     if not has_profile and abs(ram_mb - declared_ram) > declared_ram * 0.05:
         reports.append(f"RAM {ram_mb} MiB differs from declared {declared_ram} MiB")
-    ceiling = int(ram_mb * (1 - float(spec["reserve_fraction"]))) * MIB
-    cap_limit = int(ceiling * float(spec["max_overcommit_ratio"]))
     steady_limit = int(ram_mb * MIB * float(spec["max_steady_state_fraction"]))
     if finding := _steady_state_finding(snapshot, steady_limit):
         reports.append(finding)
+    reports.extend(t1_1_findings(spec, snapshot, ram_mb))
+    if _checks_batch(spec, snapshot):
+        reports.extend(batch_capacity(spec, snapshot, ram_mb).findings)
+    return list(dict.fromkeys(reports))
 
+
+def t1_1_findings(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int) -> list[str]:
+    """The T1-1 aggregate over live capacity caps, shared by --preflight and --sample."""
+    reports: list[str] = []
+    ceiling = int(ram_mb * (1 - float(spec["reserve_fraction"]))) * MIB
+    cap_limit = int(ceiling * float(spec["max_overcommit_ratio"]))
     service_caps = 0
     for declaration in spec["services"]:
         unit = declaration["unit"]
@@ -1906,18 +1975,18 @@ def admission_findings(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int) -> l
         parse_bytes(row.memory_max) for row in snapshot.rows.values()
         if row.classification == "paused-application" and row.memory_max is not None
     )
-    # Release-capped units count at their declared cap whether or not they run:
-    # reconcile() refuses any loaded MemoryMax that differs from it, so the
-    # declared value is the cap the unit would run under.
-    release_caps = sum(release_capped_caps(spec).values())
+    # Release-capped units count whether or not they run: a declared-mode row at
+    # its declared cap (reconcile() refuses any loaded MemoryMax that differs),
+    # a live-mode row at its loaded MemoryMax. Live one-shots go to batch below.
+    release = release_reservation(spec, snapshot)
+    reports.extend(release.problems)
+    release_caps = sum(release.steady.values())
     if service_caps + retained + release_caps > cap_limit:
         reports.append(
             f"aggregated application, release-capped and retained resume caps exceed "
             f"{cap_limit / MIB:g} MiB (T1-1)"
         )
-    if has_profile or spec.get("timer_jobs"):
-        reports.extend(batch_capacity(spec, snapshot, ram_mb).findings)
-    return list(dict.fromkeys(reports))
+    return reports
 
 
 def memory_sample(spec: MemoryBudget, snapshot: Snapshot, meminfo: pathlib.Path) -> dict[str, object]:
@@ -1941,9 +2010,16 @@ def memory_sample(spec: MemoryBudget, snapshot: Snapshot, meminfo: pathlib.Path)
     rows = snapshot.rows
     application_units = {svc["unit"]: snapshot.observation(svc["unit"]) for svc in spec["services"]}
     application_units.update({unit: row for unit, row in rows.items() if row.classification == "paused-application"})
-    admission = list(snapshot.admission_findings)
+    admission = list(dict.fromkeys(snapshot.admission_findings + release_reservation(spec, snapshot).problems))
     if line is not None and (finding := _steady_state_finding(snapshot, line)):
         admission.append(finding)
+    try:
+        if ram is None or ram <= 0:
+            raise ValueError("MemTotal unknown")
+        admission.extend(t1_1_findings(spec, snapshot, ram))
+    except (KeyError, TypeError, ValueError) as error:
+        admission.append(f"cannot evaluate the T1-1 aggregate ({type(error).__name__} in memory_sample)")
+    admission = list(dict.fromkeys(admission))
     sample: dict[str, object] = {
         "schema_version": 3,
         "ts": selected.finished_at if selected is not None else snapshot.timestamp,
@@ -1965,7 +2041,7 @@ def memory_sample(spec: MemoryBudget, snapshot: Snapshot, meminfo: pathlib.Path)
         "unit_observations": {unit: asdict(row) for unit, row in rows.items()},
     }
     has_profile = snapshot.batch_profile is not None or snapshot.batch_profile_error is not None
-    if has_profile or spec.get("timer_jobs"):
+    if _checks_batch(spec, snapshot):
         capacity = batch_capacity(spec, snapshot, ram)
         sample["admission_findings"] = list(dict.fromkeys(admission + capacity.findings))
         if has_profile:
@@ -1997,10 +2073,18 @@ def check_budget(
     hygiene: list[str] = []
     verified_pauses: dict[str, WorkloadPause] = {}
     absent_pauses: set[str] = set()
+    # One reader for release-capped reservations in every mode. A live-mode
+    # unit whose loaded cap is unknown, infinite or unreloaded is a breach here
+    # whether or not it is running, not an admission note.
+    release = release_reservation(spec, snapshot)
     if snapshot is not None:
         breaches.extend(f"memory population incomplete: {finding}" for finding in snapshot.findings)
+        # A refused release cap is always a breach under its own category
+        # (`release-cap-unknown`), running or not: it is never a population
+        # finding, so its alert identity survives a one-shot exiting.
+        breaches.extend(release.problems)
         hygiene.extend(f"memory admission unavailable: {finding}" for finding in snapshot.admission_findings
-                       if finding not in snapshot.findings)
+                       if finding not in snapshot.findings and finding not in release.problems)
         for unit, pause in pauses.items():
             row = snapshot.observation(unit)
             if row is not None and row.state == "declared-off":
@@ -2121,15 +2205,20 @@ def check_budget(
                 total_bytes_credited += retained
                 rows.append((unit, retained))
 
-    # Release-capped units (Gen) count in the sum at their declared caps
-    # wherever the RAM figure is the box's own: live MemTotal, or the batch
-    # profile's expected_ram_mib. budget.yaml's ram_mb predates the box resize
-    # that profile records, so off-box without a profile they are listed but
-    # not summed. That adds no bound the file did not already have; the
-    # on-box --declared, --installed and --preflight runs all sum them.
-    # Their loaded MemoryMax is compared in reconcile(), which reports a
-    # mismatch through snapshot.findings / admission_findings above.
-    release_caps = release_capped_caps(spec)
+    # Release-capped units count in the sum wherever the RAM figure is the
+    # box's own: live MemTotal, or the batch profile's expected_ram_mib.
+    # budget.yaml's ram_mb predates the box resize that profile records, so
+    # off-box without a profile they are listed but not summed. That adds no
+    # bound the file did not already have; --declared with a batch profile,
+    # --installed and --preflight sum them. A declared-mode row counts its
+    # declared cap; its loaded MemoryMax is compared in reconcile(), which
+    # reports a mismatch through snapshot.findings / admission_findings above.
+    # A live-mode row counts the loaded MemoryMax reconcile() admitted, so it
+    # is summed only with a snapshot (--installed here, --preflight and
+    # --sample in t1_1_findings); --declared, on-box or off-box, never sums
+    # it. One whose cap is unknown is a breach (above).
+    release_caps = release.steady
+    live_rows = [unit for unit, cap in release_capped_caps(spec).items() if cap is None]
     count_release = installed or ram_from_box
     if count_release:
         for unit, cap in release_caps.items():
@@ -2298,9 +2387,13 @@ def check_budget(
     # declared substitute for that is what this file removed on 2026-07-29.
     tj_mb = sum(parse_bytes(t["memory_max"]) for t in timer_jobs) // 1024**2 if timer_jobs else 0
     capacity: BatchCapacity | None = None
-    if snapshot is not None and (uses_batch_profile or timer_jobs):
+    if _checks_batch(spec, snapshot):
+        assert snapshot is not None
         capacity = batch_capacity(spec, snapshot, ram_mb)
-        breaches.extend(message for message in capacity.findings if message not in snapshot.findings)
+        # An unknown live one-shot is already a `release cap unknown` breach above.
+        duplicate = {_unknown_oneshot(unit) for unit in release.unknown}
+        breaches.extend(message for message in capacity.findings
+                        if message not in snapshot.findings and message not in duplicate)
 
     if not args.quiet or over or ss_over or breaches or hygiene:
         label = "installed" if installed else "declared"
@@ -2314,6 +2407,12 @@ def check_budget(
             for unit, cap in sorted(release_caps.items(), key=lambda r: -r[1]):
                 print(f"  [release] {unit:<18} {cap // 1024**2:>5} MB  "
                       f"summed on-box against the box's RAM")
+        if snapshot is None:
+            for unit in live_rows:
+                print(f"  [release] {unit:<18}    -- MB  live mode: its loaded cap is read "
+                      f"and reserved on-box")
+        for unit, cap in sorted(release.oneshot.items(), key=lambda r: -r[1]):
+            print(f"  [release one-shot] {unit:<18} {cap // 1024**2:>5} MB  reserved in batch headroom")
         cap_verdict = "OVER" if over else "within declared overcommit"
         if not over and snapshot is not None and (snapshot.findings or snapshot.admission_findings):
             cap_verdict = "unproven, incomplete admission coverage"

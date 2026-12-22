@@ -14,6 +14,7 @@
 #   sudo ./install-resource-limits.sh --dry-run          # print what would change
 #   sudo ./install-resource-limits.sh --verify           # restart each unit + assert port (acceptance criteria I4512)
 #   sudo ./install-resource-limits.sh --dry-run --verify # print what would restart
+#   sudo ./install-resource-limits.sh --restore          # revert path: render without live admission
 #
 # --verify: after installing limits, restarts each limited service sequentially
 # and asserts it binds its port within a timeout. Catches the defect that hit
@@ -35,6 +36,12 @@ BUDGET="${BUDGET:-$HERE/systemd/resource-limits/budget.yaml}"
 # BUDGET now is: it is the only way to exercise the guard below off-box, in
 # CI, without a real systemd (alpha-engine-config-I6277).
 RUNTIME_DROPIN_ROOT="${RUNTIME_DROPIN_ROOT:-/run/systemd/system.control}"
+# Where the generated drop-ins go. Overridable for the same off-box reason.
+DROPIN_ROOT="${DROPIN_ROOT:-/etc/systemd/system}"
+# The installer's success record: every drop-in it rendered, and how they were
+# admitted, in ONE file written to a temp name and renamed. A crash therefore
+# never leaves a record naming drop-ins the installer did not finish writing.
+RECORD="${RESOURCE_LIMITS_RECORD:-/var/lib/dashboard-deploy/resource-limits.record}"
 
 # 99- so this drop-in sorts LAST and therefore wins. systemd merges drop-ins in
 # alphabetical order with later files overriding earlier ones, and the legacy
@@ -59,10 +66,18 @@ LEGACY_NAMES=("override.conf" "10-memory.conf")
 
 DRY_RUN=0
 VERIFY=0
+RESTORE=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --verify) VERIFY=1 ;;
+    # The revert path (deploy-on-merge.sh revert_to_last_good). It re-renders
+    # the reverted tree's budget -- the one admitted when that sha deployed --
+    # WITHOUT live admission, so a box that fails admission can still be put
+    # back, and it fails loudly (non-zero) on any error. Restoring without
+    # admission can reinstall a budget that no longer fits; only --installed
+    # (box_health.sh) catches that, after the fact.
+    --restore) RESTORE=1 ;;
   esac
 done
 
@@ -87,17 +102,6 @@ if ! "$PY" "$HERE/check_memory_budget.py" --declared --quiet --budget "$BUDGET";
     exit 1
 fi
 
-# A byte-identical render never touches a unit or clears a cap. Before the
-# first actual mutation, reconcile the live population and all capacity bounds.
-preflight_done=0
-verify_live_population() {
-    [[ $preflight_done -eq 0 ]] || return 0
-    if ! "$PY" "$HERE/check_memory_budget.py" --preflight --budget "$BUDGET"; then
-        echo "REFUSING to install: live memory admission failed." >&2
-        exit 1
-    fi
-    preflight_done=1
-}
 
 # ── Refuse to render a User= for an account that does not exist ─────────────
 #
@@ -184,10 +188,37 @@ if [[ $runtime_override_hit -eq 1 ]]; then
     exit 1
 fi
 
+# ── Live admission on EVERY install, before any mutation ─────────────────────
+# Release-capped units (budget.yaml::release_capped) are never rendered here,
+# so "the services drop-ins already match" says nothing about them. An early
+# return before this check let a deploy stamp success with no live admission
+# at all (crucible-dashboard#1084 review). It reads systemd and the cgroups
+# only; this installer runs no daemon-reload for admission. --restore skips
+# it on purpose (see the flag above); --dry-run changes nothing.
+if [[ $DRY_RUN -eq 0 && $RESTORE -eq 0 ]]; then
+    if ! "$PY" "$HERE/check_memory_budget.py" --preflight --budget "$BUDGET"; then
+        echo "REFUSING to install: live memory admission failed. Nothing was written." >&2
+        exit 1
+    fi
+fi
+
+# The admission history, read ONCE and before any write: a missing or
+# unreadable record is a warning, never a failure, because the revert path
+# needs a last-good tree, not a record (crucible-dashboard#1084 review).
+RECORD_ADMISSIONS=""
+if [[ $DRY_RUN -eq 0 ]]; then
+    if [[ -r "$RECORD" ]]; then
+        RECORD_ADMISSIONS=$(grep '^# admitted ' "$RECORD" || true)
+    else
+        echo "WARNING: no readable admission record at $RECORD; starting a new one" >&2
+    fi
+fi
+
 CHANGED=0
+RECORD_BODY=""
 while IFS='|' read -r unit user high max swapmax; do
     [[ -z "$unit" ]] && continue
-    dir="/etc/systemd/system/${unit}.d"
+    dir="${DROPIN_ROOT}/${unit}.d"
     target="${dir}/${DROPIN_NAME}"
 
     # USER DIRECTIVE: set when budget.yaml declares a per-service user.
@@ -276,12 +307,12 @@ EOF
         if [[ $DRY_RUN -eq 1 ]]; then
             echo "would remove superseded $lpath"
         else
-            verify_live_population
             rm -f "$lpath"
             echo "removed superseded $lpath"
         fi
     done
 
+    RECORD_BODY+="=== ${target}"$'\n'"${rendered}"$'\n'
     if [[ -f "$target" ]] && [[ "$(cat "$target")" == "$rendered" ]]; then
         continue
     fi
@@ -290,7 +321,6 @@ EOF
     if [[ $DRY_RUN -eq 1 ]]; then
         echo "would write $target (MemoryHigh=$high MemoryMax=$max${swapmax:+ MemorySwapMax=$swapmax})"
     else
-        verify_live_population
         mkdir -p "$dir"
         printf '%s\n' "$rendered" > "$target"
         chmod 644 "$target"
@@ -310,13 +340,56 @@ if [[ $DRY_RUN -eq 1 ]]; then
     exit 0
 fi
 
+# write_record: the success record, one atomic temp-then-rename write: a
+# header naming how this render was let in, at which sha (DEPLOY_SHA, set by
+# deploy-on-merge.sh), the last 20 admissions as `# admitted <sha> <utc>
+# sha256=<drop-ins digest>` lines, then the drop-ins themselves. --restore
+# reads the admission lines to say which sha admitted the render it puts back.
+# It is called only after a successful daemon-reload, so a record never claims
+# a render systemd has not loaded.
+DEPLOY_SHA="${DEPLOY_SHA:-unknown}"
+RENDER_DIGEST=$(printf '%s' "$RECORD_BODY" | sha256sum | cut -d' ' -f1)
+write_record() {
+    local how="$1" now tmp history="$RECORD_ADMISSIONS"
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    if [[ "$how" == admitted ]]; then
+        history=$(printf '%s\n# admitted %s %s sha256=%s' "$history" "$DEPLOY_SHA" "$now" "$RENDER_DIGEST" \
+                  | sed '/^$/d' | tail -n 20)
+    fi
+    mkdir -p "$(dirname "$RECORD")"
+    tmp=$(mktemp "${RECORD}.XXXXXX")
+    { printf '# resource-limits %s %s %s sha256=%s\n' "$how" "$DEPLOY_SHA" "$now" "$RENDER_DIGEST"
+      if [[ -n "$history" ]]; then printf '%s\n' "$history"; fi
+      printf '%s' "$RECORD_BODY"; } > "$tmp"
+    chmod 644 "$tmp"
+    mv -f "$tmp" "$RECORD"
+}
+if [[ $RESTORE -eq 1 ]]; then
+    admitted_at=""
+    while read -r _hash _word sha _when digest; do
+        [[ "$digest" == "sha256=${RENDER_DIGEST}" ]] && admitted_at="$sha"
+    done <<< "$RECORD_ADMISSIONS"
+    if [[ -n "$admitted_at" ]]; then
+        echo "restore: this render was admitted at ${admitted_at}"
+    else
+        echo "restore: WARNING no recorded admission of this render; nothing admitted it on this run" >&2
+    fi
+fi
+RECORD_HOW=$([[ $RESTORE -eq 1 ]] && echo restored || echo admitted)
+
+# daemon-reload on EVERY run, changed or not. The drop-ins are written before
+# the reload, so after a failed reload a retry finds them "already matching"
+# while systemd still holds the old limits; an early success there recorded a
+# restore or an admission systemd never loaded (crucible-dashboard#1084
+# review). Reloading is idempotent, and set -e stops before any record.
+systemctl daemon-reload
+echo "daemon-reload done."
+
 if [[ $CHANGED -eq 0 ]]; then
+    write_record "$RECORD_HOW"
     echo "no changes; drop-ins already match budget.yaml"
     exit 0
 fi
-
-systemctl daemon-reload
-echo "daemon-reload done."
 
 # Regenerate the watchdog's service/port manifest from the same budget.yaml, so
 # adding a service to the budget also puts it under box_health.sh coverage.
@@ -329,6 +402,7 @@ echo "New MemoryMax takes effect on the running cgroup immediately;"
 echo "Restart=/RestartSec= apply to the NEXT start of each unit."
 echo
 echo "Verify with: $HERE/check_memory_budget.py --installed"
+write_record "$RECORD_HOW"
 
 # ── Restart smoke test (alpha-engine-config-I4512) ───────────────────────────
 # A ceiling that permits running but prevents booting is the exact failure mode

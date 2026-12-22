@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import shlex
@@ -26,6 +27,7 @@ _UNIT = re.compile(r"[A-Za-z0-9_.@:\\\\-]+\.service", re.ASCII)
 _PROPERTIES = (
     "Id", "Names", "LoadState", "ActiveState", "Type", "ControlGroup",
     "UnitFileState", "MemoryMax", "MainPID", "SubState", "FragmentPath", "TriggeredBy", "Slice",
+    "MemoryHigh", "NeedDaemonReload", "DropInPaths",
 )
 _SLICE_LIMITS = (
     ("MemoryHigh", "memory.high"),
@@ -44,6 +46,11 @@ _STOPPING_ACTIVE = {"deactivating"}
 # sat there in 199 of 288 samples, and each read as "activating service has no
 # readable ControlGroup", so emit-service-memory exited 2 (incomplete sample).
 _NO_PROCESS_SUBSTATES = {"exited", "auto-restart"}
+
+
+def _consuming(service: Service) -> bool:
+    """systemd says the unit has processes (active, not between runs)."""
+    return service.active not in _INACTIVE and service.substate not in _NO_PROCESS_SUBSTATES
 _LOCAL_UNITS = ("/etc/systemd/system/", "/run/systemd/system/", "/usr/local/lib/systemd/system/")
 # Running work is measured load, not a reason to refuse (Brian, 2026-12-02,
 # alpha-engine-config-I15079 option A). The box is never quiet: the deploy runs
@@ -58,8 +65,11 @@ _LOGIN_CHILD = re.compile(r"user@[0-9]+\.service|session-[A-Za-z0-9]+\.scope")
 # the inventory. A release-capped unit is listed even before its release is
 # installed: systemd then answers LoadState=not-found, which is a known absence.
 _MANDATORY_CLASSES = {"application", "batch", "release-capped"}
-_SIZE = re.compile(r"([1-9][0-9]*)([KMG]?)", re.ASCII)
-_SIZE_UNITS = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3}
+# One size grammar for budget.yaml caps and unit-file caps: a positive decimal
+# of at most 13 digits (1 TiB is 13), checked before int(), and systemd's
+# parse_size() suffixes (base 1024). Any other form is refused, not guessed.
+_SIZE = re.compile(r"([1-9][0-9]{0,12})([KMGT]?)", re.ASCII)
+_SIZE_UNITS = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
 _SETTLE_ATTEMPTS = 5
 _SETTLE_DELAY_S = 0.1
 
@@ -99,14 +109,20 @@ class ClassifiedUnit(UnitName):
 
 
 class _ReleaseCappedOptions(TypedDict, total=False):
+    #: Declared mode: the cap the release unit file must carry, exactly.
+    memory_max: str
     #: Unit-name prefix of the release's qualification-drill stand-ins for this unit
-    #: (`<prefix><12 hex run id>.service`). See release_stand_ins().
+    #: (`<prefix><12 hex run id>.service`). See release_stand_ins(). Declared mode only.
     stand_in: str
+    #: Live mode: where the cap is set. The row carries no number; the loaded
+    #: MemoryMax is read and reserved. See release_cap_bytes().
+    owner: str
+    #: Live mode: a one-shot, reserved in batch headroom rather than in T1-1.
+    oneshot: bool
 
 
 class ReleaseCappedUnit(ClassifiedUnit, _ReleaseCappedOptions):
     """A unit whose MemoryMax a pinned release owns, not install-resource-limits.sh."""
-    memory_max: str
 
 
 class _ObservationOptions(TypedDict, total=False):
@@ -144,6 +160,9 @@ class Service:
     fragment: str = ""
     triggered_by: frozenset[str] = frozenset()
     slice_unit: str = ""
+    memory_high: str = ""
+    need_daemon_reload: str = ""
+    drop_in_paths: str = ""
 
 
 @dataclass(frozen=True)
@@ -175,6 +194,9 @@ class Observation:
     memory_max: str | None
     reason: str | None = None
     load_state: str | None = None
+    #: For a release-capped unit, its CapVerdict kind ("ok" or the refusal
+    #: kind). A refused value is never recorded: memory_max is then None.
+    cap_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -198,6 +220,9 @@ class Snapshot:
     batch_profile_error: str | None = None
     batch_groups: dict[str, BatchObservation] = field(default_factory=dict)
     admission_cuts: tuple[AdmissionCut, ...] = ()
+    #: release_cap_verdict() for every release-capped unit systemd reported
+    #: (declared, live and stand-in rows): the only record of their caps.
+    release_caps: dict[str, CapVerdict] = field(default_factory=dict)
 
     def observation(self, name: str) -> Observation | None:
         return self.rows.get(self.aliases.get(name, name))
@@ -318,6 +343,33 @@ def _batch_service_files(profile: BatchProfile) -> set[str]:
             and any(group.member_for(unit) is not None for group in profile.groups)}
 
 
+def _service(values: dict[str, str]) -> Service:
+    unit = values.get("Id", "")
+    if not _valid_unit(unit) or not values.get("LoadState") or not values.get("ActiveState"):
+        raise ValueError("systemd service inventory contains an incomplete entry")
+    try:
+        aliases = service_names(values.get("Names", "")) | {unit}
+    except ValueError as error:
+        raise ValueError(f"{unit}: invalid Names returned by systemd: {error}") from error
+    raw_pid = values.get("MainPID", "") or "0"
+    if not raw_pid.isdecimal():
+        raise ValueError(f"{unit}: invalid MainPID returned by systemd")
+    return Service(
+        unit, aliases, values["LoadState"], values["ActiveState"],
+        values.get("Type", ""), values.get("ControlGroup", ""),
+        values.get("UnitFileState", ""), values.get("MemoryMax", ""),
+        int(raw_pid), values.get("SubState", ""), values.get("FragmentPath", ""),
+        frozenset(values.get("TriggeredBy", "").split()), values.get("Slice", ""),
+        values.get("MemoryHigh", ""), values.get("NeedDaemonReload", ""), values.get("DropInPaths", ""),
+    )
+
+
+def reread_service(unit: str) -> Service | None:
+    """systemd's current view of one unit, for release_cap_verdict()'s one re-read."""
+    shown = _show_properties({unit}, _PROPERTIES)
+    return _service(shown[0]) if len(shown) == 1 else None
+
+
 def _live_services(
     expected: set[str], profile: BatchProfile | None,
 ) -> tuple[dict[str, Service], dict[str, str]]:
@@ -345,24 +397,8 @@ def _live_services(
             probes[probe] = template
     services: dict[str, Service] = {}
     for values in _show_properties(names | probes.keys(), _PROPERTIES):
-        unit = values.get("Id", "")
-        if not _valid_unit(unit) or not values.get("LoadState") or not values.get("ActiveState"):
-            raise ValueError("systemd service inventory contains an incomplete entry")
-        try:
-            aliases = service_names(values.get("Names", "")) | {unit}
-        except ValueError as error:
-            raise ValueError(f"{unit}: invalid Names returned by systemd: {error}") from error
-        raw_pid = values.get("MainPID", "") or "0"
-        if not raw_pid.isdecimal():
-            raise ValueError(f"{unit}: invalid MainPID returned by systemd")
-        service = Service(
-            unit, aliases, values["LoadState"], values["ActiveState"],
-            values.get("Type", ""), values.get("ControlGroup", ""),
-            values.get("UnitFileState", ""), values.get("MemoryMax", ""),
-            int(raw_pid), values.get("SubState", ""), values.get("FragmentPath", ""),
-            frozenset(values.get("TriggeredBy", "").split()), values.get("Slice", ""),
-        )
-        for alias in aliases:
+        service = _service(values)
+        for alias in service.names:
             if alias in services and services[alias] != service:
                 raise ValueError(f"{alias}: systemd returned inconsistent service identities")
             services[alias] = service
@@ -681,16 +717,52 @@ def _unowned_cgroups(
     return inventory
 
 
-def release_cap_bytes(entry: ReleaseCappedUnit) -> int:
-    """Parse a declared release cap. Anything but a finite size is refused."""
+_RELEASE_KEYS = frozenset(_ReleaseCappedOptions.__annotations__) | {"unit", "reason"}
+_LIVE_ONLY = frozenset({"owner", "oneshot"})
+
+
+def release_cap_bytes(entry: ReleaseCappedUnit) -> int | None:
+    """Validate one `release_capped:` row and return its declared cap.
+
+    Two modes, told apart by `owner`:
+      - declared: no owner; a finite memory_max the loaded unit must equal.
+      - live: an owner and no number. The unit file is the one home of the cap,
+        so the loaded MemoryMax is read and reserved; returns None.
+    A live row carrying a number or a stand_in (two homes for one cap), an
+    unknown key, or a non-boolean `oneshot` is refused.
+    """
+    unit = entry.get("unit")
+    unknown = sorted(set(entry) - _RELEASE_KEYS)
+    if unknown:
+        raise ValueError(f"release-capped: {unit!r} has unsupported keys {unknown}")
+    if "owner" in entry:
+        owner = cast(object, entry["owner"])  # YAML: checked, not trusted
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError(f"release-capped: {unit!r} owner must name where the cap is set")
+        numbers = sorted(set(entry) & {"memory_max", "stand_in"})
+        if numbers:
+            raise ValueError(f"release-capped: live-mode {unit!r} reads its cap from its owner; "
+                             f"remove {numbers}")
+        if "oneshot" in entry and cast(object, entry["oneshot"]) is not True:
+            raise ValueError(f"release-capped: {unit!r} oneshot must be true or absent")
+        return None
+    if _LIVE_ONLY & set(entry):
+        raise ValueError(f"release-capped: {unit!r} oneshot is a live-mode key; declare an owner")
     match = _SIZE.fullmatch(str(entry.get("memory_max", "")).strip())
     if match is None:
-        raise ValueError(f"release-capped: {entry.get('unit')!r} needs a finite memory_max")
+        raise ValueError(f"release-capped: {unit!r} needs a finite memory_max or an owner")
     return int(match.group(1)) * _SIZE_UNITS[match.group(2)]
 
 
-def release_capped_caps(spec: ObservationSpec) -> dict[str, int]:
+def release_capped_caps(spec: ObservationSpec) -> dict[str, int | None]:
+    """Every release-capped unit's declared cap; None for a live-mode row."""
     return {entry["unit"]: release_cap_bytes(entry) for entry in spec.get("release_capped") or []}
+
+
+def live_release_oneshots(spec: ObservationSpec) -> set[str]:
+    """Live-mode one-shots: reserved in batch headroom, not in the T1-1 sum."""
+    return {entry["unit"] for entry in spec.get("release_capped") or []
+            if release_cap_bytes(entry) is None and entry.get("oneshot")}
 
 
 _STAND_IN_PREFIX = re.compile(r"[A-Za-z0-9_.-]+-")
@@ -713,6 +785,7 @@ def release_stand_ins(spec: ObservationSpec) -> list[tuple[re.Pattern[str], str]
     """
     found: list[tuple[re.Pattern[str], str]] = []
     for entry in spec.get("release_capped") or []:
+        release_cap_bytes(entry)  # a live row carrying a stand_in refuses here
         prefix = cast(object, entry.get("stand_in"))  # YAML: checked, not trusted
         if prefix is None:
             continue
@@ -722,34 +795,210 @@ def release_stand_ins(spec: ObservationSpec) -> list[tuple[re.Pattern[str], str]
     return found
 
 
-def _stand_in_problem(production: Service | None, unit: str) -> str | None:
-    """A stand-in shares its production unit's reservation, so that unit must be stopped."""
-    if production is None:
-        return f"drill stand-in for {unit}, which has no systemd inventory entry"
-    if production.active not in _INACTIVE or production.main_pid:
-        return f"drill stand-in runs while {unit} is {production.active}; one reservation cannot hold both"
-    return None
+# ── release_cap_verdict: the only path that admits or refuses a release cap ──
+#
+# Every mode reads release caps through this one function: --preflight (and so
+# the installer, which runs it on every deploy), --installed and --sample. A
+# refusal carries a kind and which value it was about, both chosen here; the
+# rejected value itself is never kept, recorded or printed.
+_PAGE = os.sysconf("SC_PAGE_SIZE")
+# Loaded byte limits: a positive decimal of at most 13 digits (1 TiB is 13),
+# checked before int(). `infinity` and a missing value are their own kinds.
+_LOADED_BYTES = re.compile(r"[1-9][0-9]{0,12}", re.ASCII)
+_CAP_KEYS = ("MemoryMax", "MemoryHigh")
+_KERNEL_FILES = {"MemoryMax": "memory.max", "MemoryHigh": "memory.high"}
+#: Bounded wait before the one re-read of a mismatch (systemd may be mid-apply).
+MISMATCH_RETRY_S = 2.0
 
 
-def _release_cap_problem(service: Service, declared: int, live: bool) -> str | None:
-    """Name why a release-capped unit's loaded MemoryMax cannot be admitted.
+@dataclass(frozen=True)
+class CapVerdict:
+    """A release cap admitted (kind "ok", bytes set) or refused (bytes None).
 
-    The release unit file is the only place the cap is set. A loaded unit must
-    report exactly the declared bytes; anything else, including a missing or
-    `infinity` value, is refused. A unit systemd does not know (not installed
-    yet) holds no memory and its declared cap is still reserved by the caller.
+    kind: ok, not_loaded, missing, infinity, unparsable, below_page,
+    high_above_max, unreloaded, mismatch, unreadable or overlap.
     """
-    if service.load == "not-found" or (service.load == "masked" and not live):
-        return ("running without a loaded unit file, so its release MemoryMax is unknown"
-                if live else None)
+    unit: str
+    bytes: int | None
+    kind: str
+    where: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.kind == "ok"
+
+    @property
+    def finding(self) -> str:
+        return f"release cap unknown: {self.unit}: {self.where}: {self.kind}"
+
+
+class _Refused(Exception):
+    def __init__(self, kind: str, where: str) -> None:
+        super().__init__(kind)
+        self.kind, self.where = kind, where
+
+
+def _loaded_bytes(raw: str, where: str) -> int:
+    if not raw:
+        raise _Refused("missing", where)
+    if raw == "infinity":
+        raise _Refused("infinity", where)
+    if not _LOADED_BYTES.fullmatch(raw):
+        raise _Refused("unparsable", where)
+    value = int(raw)
+    if value < _PAGE:
+        raise _Refused("below_page", where)
+    return value
+
+
+def _on_disk_caps(service: Service) -> dict[str, int | None]:
+    """The last `[Service]` MemoryMax/MemoryHigh across FragmentPath then
+    DropInPaths, in systemd's order. None is `infinity` or never set."""
+    if not service.fragment.startswith("/"):
+        raise _Refused("unreadable", "FragmentPath")
+    drop_ins = service.drop_in_paths.split(" ") if service.drop_in_paths else []
+    # systemctl prints DropInPaths space-separated: a path with whitespace would
+    # split into pieces that are not each an absolute .conf path, and refuses.
+    if any(not path.startswith("/") or not path.endswith(".conf") for path in drop_ins):
+        raise _Refused("unparsable", "DropInPaths")
+    caps: dict[str, int | None] = {key: None for key in _CAP_KEYS}
+    for path in [service.fragment, *drop_ins]:
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise _Refused("unreadable", "unit files") from None
+        section = ""
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line[0] in "#;":
+                continue
+            if line.endswith("\\"):  # a continuation could carry a cap into another key
+                raise _Refused("unparsable", "unit files")
+            if line.startswith("[") and line.endswith("]"):
+                section = line
+                continue
+            key, sep, value = line.partition("=")
+            key, value = key.strip(), value.strip()
+            if section != "[Service]" or not sep or key not in _CAP_KEYS:
+                continue
+            if value == "infinity":
+                caps[key] = None
+                continue
+            match = _SIZE.fullmatch(value)
+            if match is None:  # empty, percentage, fraction, specifier, other suffix
+                raise _Refused("unparsable", f"on-disk {key}")
+            caps[key] = int(match.group(1)) * _SIZE_UNITS[match.group(2)]
+    return caps
+
+
+def _kernel_caps(root: Path, group: str) -> dict[str, int] | None:
+    """memory.max/memory.high the kernel enforces now; None only if the cgroup
+    directory itself is gone (the unit stopped). A cgroup without the files
+    (memory controller off) enforces no cap and refuses."""
+    caps: dict[str, int] = {}
+    try:
+        directory = cgroup_path(root, group)
+    except ValueError:
+        raise _Refused("unparsable", "ControlGroup") from None
+    for key, name in _KERNEL_FILES.items():
+        try:
+            raw = (directory / name).read_text().strip()
+        except FileNotFoundError:
+            if not directory.is_dir():
+                return None
+            raise _Refused("missing", f"kernel {name}") from None
+        except OSError:
+            raise _Refused("unreadable", f"kernel {name}") from None
+        if raw == "max":
+            raise _Refused("infinity", f"kernel {name}")
+        if not re.fullmatch(r"[0-9]{1,13}", raw):
+            raise _Refused("unparsable", f"kernel {name}")
+        caps[key] = int(raw)
+    return caps
+
+
+def _page_down(value: int) -> int:
+    return value - value % _PAGE
+
+
+def _live_cap(service: Service, root: Path, running: bool) -> int:
+    """Admit a live-mode cap: loaded = unit files on disk, and for a running
+    unit also = the kernel's (page-aligned, as systemd 252
+    unit_compare_memory_limit compares them). NeedDaemonReload must be `no`."""
     if service.load != "loaded":
-        return f"LoadState {service.load or 'unknown'}, so its release MemoryMax is unknown"
-    raw = service.memory_max
-    if not raw.isdecimal():
-        return f"loaded MemoryMax is {raw or 'missing'}, not the declared release cap {declared} bytes"
-    if int(raw) != declared:
-        return f"loaded MemoryMax {raw} bytes differs from the declared release cap {declared} bytes"
-    return None
+        raise _Refused("not_loaded", "LoadState")
+    loaded = {key: _loaded_bytes(raw, f"loaded {key}")
+              for key, raw in (("MemoryMax", service.memory_max), ("MemoryHigh", service.memory_high))}
+    if loaded["MemoryHigh"] > loaded["MemoryMax"]:
+        raise _Refused("high_above_max", "loaded MemoryHigh")
+    if service.need_daemon_reload != "no":
+        raise _Refused("unreloaded", "NeedDaemonReload")
+    on_disk = _on_disk_caps(service)
+    for key in _CAP_KEYS:
+        if on_disk[key] != loaded[key]:
+            raise _Refused("mismatch", f"loaded {key} vs unit files")
+    if running:
+        if not service.group:  # no cgroup to read: the kernel cap is unverified
+            raise _Refused("missing", "ControlGroup")
+        kernel = _kernel_caps(root, service.group)
+        for key in _CAP_KEYS if kernel is not None else ():
+            assert kernel is not None
+            if _page_down(kernel[key]) != _page_down(loaded[key]):
+                raise _Refused("mismatch", f"kernel {_KERNEL_FILES[key]} vs loaded {key}")
+    return loaded["MemoryMax"]
+
+
+def _declared_cap(service: Service, declared: int, running: bool) -> int:
+    if service.load == "not-found" or (service.load == "masked" and not running):
+        if running:
+            raise _Refused("not_loaded", "running without a unit file")
+        return declared  # not installed: holds no memory, the declared cap is reserved
+    if service.load != "loaded":
+        raise _Refused("not_loaded", "LoadState")
+    if _loaded_bytes(service.memory_max, "loaded MemoryMax") != declared:
+        raise _Refused("mismatch", "loaded MemoryMax vs declared")
+    return declared
+
+
+def release_cap_verdict(
+    row: ReleaseCappedUnit, service: Service | None, root: Path, *, running: bool,
+    unit: str | None = None, production: Service | None = None, stand_in: bool = False,
+    reread: Callable[[], Service | None] | None = None,
+) -> CapVerdict:
+    """The one decision on a release-capped unit's cap.
+
+    `row` is the budget row; `unit` names a qualification-drill stand-in of it
+    (`stand_in`, with its `production` unit), else the row's own unit. A
+    mismatch is read once more after MISMATCH_RETRY_S, with `reread` giving
+    systemd's current view, before it refuses. The re-read is judged afresh:
+    a unit that started during the wait gets the kernel comparison. The
+    verdict's bytes come from the read it admitted, and are the only value a
+    caller may publish.
+    """
+    name = unit or row["unit"]
+    declared = release_cap_bytes(row)
+
+    def decide(current: Service | None, running: bool) -> CapVerdict:
+        try:
+            if current is None:
+                raise _Refused("not_loaded", "systemd inventory")
+            cap = (_live_cap(current, root, running) if declared is None
+                   else _declared_cap(current, declared, running))
+            if stand_in:
+                if production is None:
+                    raise _Refused("not_loaded", "production unit")
+                if production.active not in _INACTIVE or production.main_pid:
+                    raise _Refused("overlap", "production unit running")
+            return CapVerdict(name, cap, "ok")
+        except _Refused as refused:
+            return CapVerdict(name, None, refused.kind, refused.where)
+
+    verdict = decide(service, running)
+    if verdict.kind == "mismatch":
+        time.sleep(MISMATCH_RETRY_S)
+        current = reread() if reread is not None else service
+        verdict = decide(current, current is not None and (bool(current.group) or _consuming(current)))
+    return verdict
 
 
 def _declared_classes(spec: ObservationSpec) -> dict[str, tuple[str, str | None]]:
@@ -925,7 +1174,7 @@ def _batch_membership(
             issue = f"ControlGroup {service.group!r} is not below the batch slice ControlGroup"
         elif not service.group and (
             service.main_pid
-            or (service.active not in _INACTIVE and service.substate not in _NO_PROCESS_SUBSTATES)
+            or _consuming(service)
         ):
             issue = "live batch member has no ControlGroup"
         elif probe and (service.group or service.active not in _INACTIVE):
@@ -954,11 +1203,13 @@ def reconcile(
     profile: BatchProfile | None = None, slices: dict[str, Slice] | None = None,
     template_probes: dict[str, str] | None = None,
     unit_state: Callable[[str], tuple[str, str]] | None = None,
+    refresh: Callable[[str], Service | None] | None = None,
 ) -> Snapshot:
     """Report coverage and working set. Every incomplete snapshot blocks admission.
 
     `unit_state` re-reads a unit whose cgroup vanished before its memory was
-    read. Without it, that unit keeps its finding.
+    read. Without it, that unit keeps its finding. `refresh` re-reads one unit
+    from systemd for release_cap_verdict()'s single retry of a mismatch.
     """
     classes = _declared_classes(spec)
     findings: list[str] = []
@@ -1030,14 +1281,33 @@ def reconcile(
     first = inventory.sample(outer, applications, measure_charge)
     known_paths = set(owners) | inventory.children.keys()
     mandatory = {unit for unit, (category, _) in classes.items() if category in _MANDATORY_CLASSES}
-    release_caps = release_capped_caps(spec)
     stand_ins = release_stand_ins(spec)
+    rows_by_unit = {row["unit"]: row for row in spec.get("release_capped") or []}
+    cap_verdicts: dict[str, CapVerdict] = {}
+
+    def judge_cap(unit: str, owner: str, service: Service | None, running: bool, stand_in: bool) -> CapVerdict:
+        """Run release_cap_verdict() and record it. A refusal goes to admission
+        only, never to the population findings, so it keeps one alert identity
+        whether or not the unit is running."""
+        verdict = release_cap_verdict(
+            rows_by_unit[owner], service, root, running=running, unit=unit,
+            production=services.get(owner) if stand_in else None, stand_in=stand_in,
+            reread=functools.partial(refresh, unit) if refresh is not None else None,
+        )
+        cap_verdicts[unit] = verdict
+        if not verdict.ok:
+            admission_findings.append(verdict.finding)
+        return verdict
+
     mandatory.update(unit for unit in pauses if unit.endswith(".service"))
     for unit in sorted(mandatory | unique.keys()):
         service = services.get(unit)
         if service is None:
             findings.append(f"{unit}: no systemd inventory entry")
-            rows[unit] = Observation("unclassified", "unmeasured", None, None, None)
+            cap_kind = None
+            if unit in rows_by_unit:
+                cap_kind = judge_cap(unit, unit, None, False, False).kind
+            rows[unit] = Observation("unclassified", "unmeasured", None, None, None, cap_kind=cap_kind)
             continue
         if service.unit != unit or unit in rows:
             continue
@@ -1080,7 +1350,15 @@ def reconcile(
                 if category == "paused-application" and not (live_max and re.fullmatch(r"[1-9][0-9]*", live_max)):
                     pause_note += "; resume requires a declared finite MemoryMax"
                     live_max = None
-                rows[unit] = Observation(category, "declared-off", None, 0, live_max, pause_note, service.load)
+                cap_kind = None
+                if category == "release-capped" and declared:
+                    # Paused, it holds no memory, but resuming it must still fit:
+                    # its cap is judged and reserved like a stopped one's.
+                    verdict = judge_cap(unit, declared[0], service, False, False)
+                    cap_kind = verdict.kind
+                    live_max = str(verdict.bytes) if verdict.ok and service.load == "loaded" else None
+                rows[unit] = Observation(category, "declared-off", None, 0, live_max, pause_note, service.load,
+                                         cap_kind)
                 continue
             findings.append(f"{unit}: declared pause does not match systemd, cgroup or listener state")
         if path is not None:
@@ -1100,7 +1378,7 @@ def reconcile(
                 findings.append(f"{unit}: application has no cgroup and is not verified paused")
         elif path is None:
             findings.append(f"{unit}: {service.active} service has no readable ControlGroup")
-        consuming = service.active not in _INACTIVE and service.substate not in _NO_PROCESS_SUBSTATES
+        consuming = _consuming(service)
         live = path is not None or consuming
         installed_application = (
             service.fragment.startswith(_LOCAL_UNITS) or bool(service.triggered_by & declared_timers)
@@ -1114,17 +1392,16 @@ def reconcile(
             admission_findings.append(f"{unit}: {reason}")
             if live:
                 findings.append(f"{unit}: {reason}")
+        cap_kind = None
         if category == "release-capped" and (declared or stand_in_for):
             capped = declared[0] if declared else stand_in_for
             assert capped is not None
-            problem = _release_cap_problem(service, release_caps[capped], live)
-            if problem is None and stand_in_for is not None:
-                problem = _stand_in_problem(services.get(stand_in_for), stand_in_for)
-            if problem is not None:
-                admission_findings.append(f"{unit}: {problem}")
-                if live:
-                    findings.append(f"{unit}: {problem}")
-        rows[unit] = Observation(category, state, group, working, live_max, reason, service.load)
+            verdict = judge_cap(unit, capped, service, live, stand_in_for is not None)
+            cap_kind = verdict.kind
+            # The verdict is the one source of the published cap: its bytes come
+            # from the read it admitted, never from an earlier, rejected read.
+            live_max = str(verdict.bytes) if verdict.ok and service.load == "loaded" else None
+        rows[unit] = Observation(category, state, group, working, live_max, reason, service.load, cap_kind)
 
     last = inventory.sample(outer, applications, measure_charge)
     inventory.verify()
@@ -1156,6 +1433,7 @@ def reconcile(
         datetime.now(timezone.utc).isoformat(), rows, paths, list(dict.fromkeys(findings)),
         admission_findings, aliases, profile, batch_groups=batch_groups,
         admission_cuts=tuple(cut for cut in (first, last) if cut is not None),
+        release_caps=cap_verdicts,
     )
 
 
@@ -1168,7 +1446,9 @@ def capture(
     expected.update(unit for unit in pauses if unit.endswith(".service"))
     ports: set[int] = listener_ports() if any(pause.port is not None for pause in pauses.values()) else set()
     if profile is None:
-        return reconcile(spec, live_services(expected), pauses, root, ports, unit_state=_unit_state)
+        return reconcile(spec, live_services(expected), pauses, root, ports, unit_state=_unit_state,
+                         refresh=reread_service)
     services, probes = _live_services(expected, profile)
     return reconcile(spec, services, pauses, root, ports, profile=profile,
-                     slices=_live_slices(profile), template_probes=probes, unit_state=_unit_state)
+                     slices=_live_slices(profile), template_probes=probes, unit_state=_unit_state,
+                     refresh=reread_service)
