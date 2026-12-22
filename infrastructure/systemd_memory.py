@@ -119,6 +119,9 @@ class _ReleaseCappedOptions(TypedDict, total=False):
     owner: str
     #: Live mode: a one-shot, reserved in batch headroom rather than in T1-1.
     oneshot: bool
+    #: Either mode: the loopback port box_health probes for this unit, as a
+    #: `services:` row's `port` (generate-box-manifest.py).
+    port: int
 
 
 class ReleaseCappedUnit(ClassifiedUnit, _ReleaseCappedOptions):
@@ -738,6 +741,10 @@ def release_cap_bytes(entry: ReleaseCappedUnit) -> int | None:
     unknown = sorted(set(entry) - _RELEASE_KEYS)
     if unknown:
         raise ValueError(f"release-capped: {unit!r} has unsupported keys {unknown}")
+    if "port" in entry:
+        port = cast(object, entry["port"])  # YAML: checked, not trusted
+        if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+            raise ValueError(f"release-capped: {unit!r} port must be a TCP port number")
     if "owner" in entry:
         owner = cast(object, entry["owner"])  # YAML: checked, not trusted
         if not isinstance(owner, str) or not owner.strip():
