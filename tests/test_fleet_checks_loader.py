@@ -59,6 +59,26 @@ def test_one_missed_run_is_tolerated_before_stale():
     assert fcl.interpret(e, check_id="x", now=NOW).status == fcl.STATUS_OK
 
 
+@pytest.mark.parametrize(
+    "valid_until, ran_at, expected",
+    [
+        (NOW - timedelta(minutes=1), NOW - timedelta(hours=27), fcl.STATUS_STALE),
+        (NOW + timedelta(minutes=1), NOW - timedelta(hours=27), fcl.STATUS_OK),
+        # A far-off limit never keeps a dead check green past this reader's own rule.
+        (NOW + timedelta(days=99), NOW - timedelta(days=30), fcl.STATUS_STALE),
+    ],
+)
+def test_a_dead_check_is_stale_at_its_own_valid_until(valid_until, ran_at, expected):
+    e = envelope(status="ok", valid_until=valid_until.isoformat(), ran_at=ran_at.isoformat())
+    assert fcl.interpret(e, check_id="c", now=NOW).status == expected
+
+
+@pytest.mark.parametrize("bad", ["soon", 7, ""])
+def test_an_unreadable_valid_until_is_never_ok(bad):
+    e = envelope(status="ok", valid_until=bad)
+    assert fcl.interpret(e, check_id="c", now=NOW).status == fcl.STATUS_UNREADABLE
+
+
 def test_missing_cadence_defaults_rather_than_disabling_staleness():
     """An envelope without cadence_minutes must not become never-stale."""
     e = envelope(cadence_minutes=None, ran_at=(NOW - timedelta(days=5)).isoformat())

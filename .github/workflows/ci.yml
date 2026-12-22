@@ -167,11 +167,17 @@ jobs:
         run: |
           pip install pip-audit
           IGNORE_ARGS=()
-          if [ -f .github/pip-audit-ignore.txt ]; then
-            while IFS= read -r vuln_id; do
+          while read -r vuln_id until; do
+            if [[ ! "$until" =~ ^until=[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+              echo "::error file=.github/pip-audit-ignore.txt::$vuln_id needs until=YYYY-MM-DD"
+              exit 1
+            fi
+            if [[ "$(date -u +%F)" < "${until#until=}" ]]; then
               IGNORE_ARGS+=(--ignore-vuln "$vuln_id")
-            done < <(grep -vE '^\s*#|^\s*$' .github/pip-audit-ignore.txt)
-          fi
+            else
+              echo "::warning file=.github/pip-audit-ignore.txt::the exception for $vuln_id has expired"
+            fi
+          done < <(grep -vE '^\s*#|^\s*$' .github/pip-audit-ignore.txt)
           pip-audit "${IGNORE_ARGS[@]}"
 
   # Lockfile compile-target guard (alpha-engine-config#2791): requirements.txt
