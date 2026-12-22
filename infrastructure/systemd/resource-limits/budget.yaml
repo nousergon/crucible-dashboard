@@ -568,9 +568,17 @@ services:
   # ── dev infrastructure ──────────────────────────────────────────────────
   - unit: litellm-proxy.service
     port: 8980
-    memory_high: 950M
-    memory_max: 1200M
+    memory_high: 1300M
+    memory_max: 1600M
     note: >
+      RE-CALIBRATED 2026-12-22: 950M/1200M -> 1300M/1600M for the LiteLLM 1.114
+      release this unit moves to. Its trial on this box held 1,124 MiB of
+      anon+swap 49 s into a start and settled at 984 MiB, idle. The old soft cap
+      sat under both, and the old hard cap 76 MiB above the start. The soft cap
+      is the start peak plus the 140 MiB working-hours growth measured below;
+      the hard cap keeps the 300 MiB reclaim window. Lower it only from an
+      uncensored peak of the new release.
+
       DO NOT LOWER without re-testing a cold start. Calibrated 2026-07-27
       (alpha-engine-config-I4441/I4451): at 150M/300M this unit could never
       cold-start — importing litellm's dependency tree exceeded the cap, the
