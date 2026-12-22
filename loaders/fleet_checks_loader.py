@@ -42,6 +42,7 @@ import os
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import cast
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -110,22 +111,18 @@ def interpret(envelope: dict | None, *, check_id: str, now: datetime) -> CheckRe
     cadence = envelope.get("cadence_minutes") or DEFAULT_CADENCE_MINUTES
     findings = tuple(envelope.get("findings") or ())
 
-    if ran_at is None:
+    # The check's own limit (its period plus grace). It can only shorten the one here.
+    stated = cast("dict[str, object]", envelope).get("valid_until")
+    valid_until = _parse_iso(stated)
+
+    if ran_at is None or (stated is not None and valid_until is None):
         return CheckResult(check_id, label, STATUS_UNREADABLE,
-                           f"{summary} (no parseable ran_at)", None,
+                           f"{summary} (no parseable ran_at or valid_until)", None,
                            cadence, envelope.get("deep_link"), findings)
 
-    stale_after = ran_at + timedelta(minutes=cadence * STALE_CADENCE_MULTIPLE)
-    if envelope.get("valid_until") is not None:
-        # The check's own limit (its period plus grace). It can only shorten ours.
-        valid_until = _parse_iso(envelope["valid_until"])
-        if valid_until is None:
-            return CheckResult(check_id, label, STATUS_UNREADABLE,
-                               f"{summary} (no parseable valid_until)", ran_at,
-                               cadence, envelope.get("deep_link"), findings)
-        stale_after = min(stale_after, valid_until)
-
-    if now > stale_after:
+    if now - ran_at > timedelta(minutes=cadence * STALE_CADENCE_MULTIPLE) or (
+        valid_until is not None and now > valid_until
+    ):
         age_h = (now - ran_at).total_seconds() / 3600
         return CheckResult(
             check_id, label, STATUS_STALE,
