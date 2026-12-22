@@ -2249,8 +2249,12 @@ def check_budget(
                 f"peak marks not writable ({_PEAK_MARKS}): {exc} — every observation "
                 f"window on this box restarts from zero until this is fixed")
 
+        # A release-capped row owns its unit's drop-ins too: admission judges the
+        # loaded MemoryMax they produce on every run (nousergon-console.service
+        # keeps the drop-in its former `services:` row rendered).
         hygiene.extend(orphan_dropins(
             {s["unit"] for s in spec["services"]} | {t["unit"] for t in timer_jobs}
+            | {r["unit"] for r in spec.get("release_capped") or []}
         ))
         # Timer jobs are drift-checked exactly like services -- a declared cap
         # that was never installed is the same defect either way. They are only

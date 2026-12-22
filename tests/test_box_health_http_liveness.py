@@ -222,12 +222,7 @@ def test_generator_emits_a_pairing_for_every_ported_service(tmp_path):
     # TIMER_MAX_STALENESS, whose entries share this literal shape.
     block = re.search(r"declare -A SERVICE_PORT=\((.*?)\n\)", out, re.S).group(1)
     pairs = dict(re.findall(r'^\s*\["([^"]+)"\]=(\S+)$', block, re.M))
-    expected = {
-        s["unit"]: str(s["port"])
-        for s in BUDGET["services"]
-        if str(s.get("port")) != "none"
-    }
-    assert pairs == expected
+    assert pairs == _declared_ports()
 
 
 def test_fallback_arrays_still_describe_the_real_box():
@@ -237,20 +232,22 @@ def test_fallback_arrays_still_describe_the_real_box():
     services, git had 5, and neither covered nginx. The fallback survived that
     change unguarded — this pins it to budget.yaml as SETS, since the fallback
     is deliberately not index-paired and nothing pairs it."""
-    services = set(re.search(r"SERVICES=\(([^)]*)\)", BOX_HEALTH).group(1).split())
-    ports = set(re.search(r"^\s+PORTS=\(([^)]*)\)", BOX_HEALTH, re.M).group(1).split())
-    services.discard("\\")  # line continuations inside the array literal
-    declared_services = {s["unit"] for s in BUDGET["services"]}
-    declared_ports = {
-        str(s["port"]) for s in BUDGET["services"] if str(s.get("port")) != "none"
-    }
-    assert services == declared_services
-    assert ports == declared_ports
+    def array(name: str) -> set[str]:
+        words = re.search(rf"^\s+{name}=\(([^)]*)\)", BOX_HEALTH, re.M).group(1).split()
+        return set(words) - {"\\"}  # line continuations inside the array literal
+
+    assert array("SERVICES") == {s["unit"] for s in BUDGET["services"]}
+    assert array("RELEASE_CAPPED") == {r["unit"] for r in BUDGET["release_capped"]}
+    assert array("PORTS") == set(_declared_ports().values())
     fallback_map = re.search(r"^    SERVICE_PORT=\((.*?)^    \)", BOX_HEALTH, re.M | re.S).group(1)
-    assert dict(re.findall(r"\[([^\]]+)\]=(\d+)", fallback_map)) == {
-        service["unit"]: str(service["port"])
-        for service in BUDGET["services"] if str(service.get("port")) != "none"
-    }
+    assert dict(re.findall(r"\[([^\]]+)\]=(\d+)", fallback_map)) == _declared_ports()
+
+
+def _declared_ports() -> dict[str, str]:
+    """Unit -> port for every budget row box_health probes: a `services:` row
+    without `port: none`, and a `release_capped:` row that declares a port."""
+    rows = [*BUDGET["services"], *BUDGET["release_capped"]]
+    return {row["unit"]: str(row["port"]) for row in rows if str(row.get("port", "none")) != "none"}
 
 
 def _bash4() -> str:

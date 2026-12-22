@@ -149,7 +149,8 @@ def main() -> int:
     args = ap.parse_args()
 
     spec = yaml.safe_load(BUDGET.read_text())
-    services, ports = [], []
+    services: list[str] = []
+    ports: list[str] = []
     # unit -> port, for the HTTP liveness probe (alpha-engine-config-I6262).
     # SERVICES and PORTS are two independent lists: `ports` skips `port: none`
     # entries, so index i of one does not necessarily describe the same
@@ -181,9 +182,14 @@ def main() -> int:
     excluded = [e["unit"] for e in spec.get("manifest_exclude", [])]
     # Units whose release, not this repo, starts them (budget.yaml::release_capped:
     # Gen's native units, which only activate_gen.py starts and stops). Monitored
-    # for liveness, never excluded: see RELEASE_CAPPED below.
-    release_capped: list[str] = [str(row["unit"]) for row in cast(
-        "list[dict[str, object]]", spec.get("release_capped") or [])]
+    # for liveness, never excluded: see RELEASE_CAPPED below. One that declares a
+    # `port` (nousergon-console-serve) is probed like a `services:` row's.
+    release_rows = cast("list[dict[str, object]]", spec.get("release_capped") or [])
+    release_capped: list[str] = [str(row["unit"]) for row in release_rows]
+    for row in release_rows:
+        if "port" in row:
+            ports.append(str(row["port"]))
+            service_port.append((str(row["unit"]), str(row["port"])))
     # budget.yaml rows first, then any installed unit that declares its own and
     # has no row here. See the module docstring for why budget.yaml wins a
     # disagreement rather than the unit file.

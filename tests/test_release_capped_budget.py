@@ -147,6 +147,8 @@ def test_release_capped_units_are_always_queried(root):
     {"unit": GEN, "memory_max": "infinity", "reason": "r"},
     {"unit": GEN, "reason": "r"},
     {"unit": GEN, "memory_max": "30M"},
+    # box_health probes the port: one it cannot use would leave the unit unprobed.
+    *({"unit": GEN, "memory_max": "30M", "reason": "r", "port": port} for port in ("5180", 0, 65536, True)),
 ])
 def test_malformed_declaration_refuses(entry):
     declared = {**spec(), "release_capped": [entry]}
@@ -200,6 +202,10 @@ def test_committed_caps_are_the_ruled_gen_caps():
         "praxis.service": None,
         "praxis-deploy.service": None,
         "praxis-beat.service": None,
+        # Not Gen: the console's host_deploy cutover (tests/test_console_cutover_admission.py).
+        # Declared mode, so the not-yet-installed serve unit reserves its cap.
+        "nousergon-console-serve.service": 950 * MIB,
+        "nousergon-console.service": 950 * MIB,
     }
 
 
