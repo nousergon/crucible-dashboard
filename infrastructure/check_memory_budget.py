@@ -84,7 +84,8 @@ if __name__ == "__main__" and not __package__:
     from batch_memory import BATCH_PROFILE, MIB, BatchProfile, load_batch_profile
     from systemd_memory import (
         CGROUP_ROOT, BatchObservation, BudgetedUnit, MemoryBudget, ObservationSpec,
-        Snapshot, capture, cgroup_path, live_release_oneshots, release_capped_caps, service_names,
+        CapVerdict, Snapshot, capture, cgroup_path, live_release_oneshots, release_capped_caps,
+        service_names,
     )
     from workload_pauses import (
         WorkloadPause, load_workload_pauses,
@@ -93,7 +94,8 @@ else:
     from infrastructure.batch_memory import BATCH_PROFILE, MIB, BatchProfile, load_batch_profile
     from infrastructure.systemd_memory import (
         CGROUP_ROOT, BatchObservation, BudgetedUnit, MemoryBudget, ObservationSpec,
-        Snapshot, capture, cgroup_path, live_release_oneshots, release_capped_caps, service_names,
+        CapVerdict, Snapshot, capture, cgroup_path, live_release_oneshots, release_capped_caps,
+        service_names,
     )
     from infrastructure.workload_pauses import (
         WorkloadPause, load_workload_pauses,
@@ -1801,38 +1803,41 @@ class ReleaseReservation(NamedTuple):
     """What each release-capped unit reserves. One reader for every mode."""
     steady: dict[str, int]  # counted in the T1-1 sum
     oneshot: dict[str, int]  # live-mode one-shots, counted in batch `required`
-    unknown: dict[str, str]  # live-mode units whose loaded cap is unknown -> why
-
-    @property
-    def problems(self) -> list[str]:
-        return [f"{unit}: {reason}" for unit, reason in self.unknown.items()]
+    unknown: set[str]  # live-mode units with no admitted cap: nothing to reserve
+    problems: list[str]  # every refused release_cap_verdict(), as its finding
 
 
 def release_reservation(spec: ObservationSpec, snapshot: Snapshot | None) -> ReleaseReservation:
-    """Declared-mode rows reserve their declared cap; live-mode rows the loaded
-    MemoryMax that reconcile() admitted (Snapshot.live_release_caps), whatever
-    the unit's run state, so a loaded but inactive one-shot reserves too.
-    Without a snapshot (--declared) a live row has no value and is left out;
-    the caller lists it as read on-box."""
+    """Read release_cap_verdict()'s results (Snapshot.release_caps), nothing else.
+
+    Declared-mode rows reserve their declared cap. Live-mode rows reserve the
+    cap their verdict admitted, whatever the unit's run state, so a stopped or
+    paused one-shot reserves too. Every refused verdict is a problem. Without
+    a snapshot (--declared) a live row has no value and is left out; the
+    caller lists it as read on-box."""
     steady: dict[str, int] = {}
     oneshot: dict[str, int] = {}
-    unknown: dict[str, str] = {}
+    unknown: set[str] = set()
+    problems: list[str] = []
     oneshots = live_release_oneshots(spec)
     for unit, declared in release_capped_caps(spec).items():
         if declared is not None:
             steady[unit] = declared
         elif snapshot is not None:
-            cap = snapshot.live_release_caps.get(unit)
-            if cap is None:
-                unknown[unit] = snapshot.live_release_problems.get(
-                    unit, "live release cap is unknown, so nothing can be reserved for it")
+            verdict = snapshot.release_caps.get(unit)
+            if verdict is None or verdict.bytes is None:
+                unknown.add(unit)
+                if verdict is None:
+                    problems.append(CapVerdict(unit, None, "not_loaded", "systemd inventory").finding)
             else:
-                (oneshot if unit in oneshots else steady)[unit] = cap
-    return ReleaseReservation(steady, oneshot, unknown)
+                (oneshot if unit in oneshots else steady)[unit] = verdict.bytes
+    if snapshot is not None:
+        problems += [verdict.finding for verdict in snapshot.release_caps.values() if not verdict.ok]
+    return ReleaseReservation(steady, oneshot, unknown, problems)
 
 
 def _unknown_oneshot(unit: str) -> str:
-    return f"release cap unknown: {unit} (one-shot), so batch headroom cannot be verified"
+    return f"release cap unknown: {unit}: one-shot cap: batch headroom unverified"
 
 
 def _checks_batch(spec: ObservationSpec, snapshot: Snapshot | None) -> bool:
@@ -1887,7 +1892,7 @@ def batch_capacity(spec: MemoryBudget, snapshot: Snapshot, ram_mb: int | None) -
     # Live-mode one-shots reserve their loaded cap on top of everything else,
     # running or not: a timer can start them at any moment.
     release = release_reservation(spec, snapshot)
-    for unit in release.unknown:
+    for unit in sorted(release.unknown):
         if unit in live_release_oneshots(spec):
             findings.append(_unknown_oneshot(unit))
             required = None
@@ -2074,8 +2079,10 @@ def check_budget(
     release = release_reservation(spec, snapshot)
     if snapshot is not None:
         breaches.extend(f"memory population incomplete: {finding}" for finding in snapshot.findings)
-        breaches.extend(f"release cap unknown: {problem}" for problem in release.problems
-                        if problem not in snapshot.findings)
+        # A refused release cap is always a breach under its own category
+        # (`release-cap-unknown`), running or not: it is never a population
+        # finding, so its alert identity survives a one-shot exiting.
+        breaches.extend(release.problems)
         hygiene.extend(f"memory admission unavailable: {finding}" for finding in snapshot.admission_findings
                        if finding not in snapshot.findings and finding not in release.problems)
         for unit, pause in pauses.items():

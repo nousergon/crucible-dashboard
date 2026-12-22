@@ -14,6 +14,7 @@
 #   sudo ./install-resource-limits.sh --dry-run          # print what would change
 #   sudo ./install-resource-limits.sh --verify           # restart each unit + assert port (acceptance criteria I4512)
 #   sudo ./install-resource-limits.sh --dry-run --verify # print what would restart
+#   sudo ./install-resource-limits.sh --restore          # revert path: render without live admission
 #
 # --verify: after installing limits, restarts each limited service sequentially
 # and asserts it binds its port within a timeout. Catches the defect that hit
@@ -35,6 +36,12 @@ BUDGET="${BUDGET:-$HERE/systemd/resource-limits/budget.yaml}"
 # BUDGET now is: it is the only way to exercise the guard below off-box, in
 # CI, without a real systemd (alpha-engine-config-I6277).
 RUNTIME_DROPIN_ROOT="${RUNTIME_DROPIN_ROOT:-/run/systemd/system.control}"
+# Where the generated drop-ins go. Overridable for the same off-box reason.
+DROPIN_ROOT="${DROPIN_ROOT:-/etc/systemd/system}"
+# The installer's success record: every drop-in it rendered, and how they were
+# admitted, in ONE file written to a temp name and renamed. A crash therefore
+# never leaves a record naming drop-ins the installer did not finish writing.
+RECORD="${RESOURCE_LIMITS_RECORD:-/var/lib/dashboard-deploy/resource-limits.record}"
 
 # 99- so this drop-in sorts LAST and therefore wins. systemd merges drop-ins in
 # alphabetical order with later files overriding earlier ones, and the legacy
@@ -59,10 +66,18 @@ LEGACY_NAMES=("override.conf" "10-memory.conf")
 
 DRY_RUN=0
 VERIFY=0
+RESTORE=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --verify) VERIFY=1 ;;
+    # The revert path (deploy-on-merge.sh revert_to_last_good). It re-renders
+    # the reverted tree's budget -- the one admitted when that sha deployed --
+    # WITHOUT live admission, so a box that fails admission can still be put
+    # back, and it fails loudly (non-zero) on any error. Restoring without
+    # admission can reinstall a budget that no longer fits; only --installed
+    # (box_health.sh) catches that, after the fact.
+    --restore) RESTORE=1 ;;
   esac
 done
 
@@ -87,17 +102,6 @@ if ! "$PY" "$HERE/check_memory_budget.py" --declared --quiet --budget "$BUDGET";
     exit 1
 fi
 
-# A byte-identical render never touches a unit or clears a cap. Before the
-# first actual mutation, reconcile the live population and all capacity bounds.
-preflight_done=0
-verify_live_population() {
-    [[ $preflight_done -eq 0 ]] || return 0
-    if ! "$PY" "$HERE/check_memory_budget.py" --preflight --budget "$BUDGET"; then
-        echo "REFUSING to install: live memory admission failed." >&2
-        exit 1
-    fi
-    preflight_done=1
-}
 
 # ── Refuse to render a User= for an account that does not exist ─────────────
 #
@@ -184,10 +188,25 @@ if [[ $runtime_override_hit -eq 1 ]]; then
     exit 1
 fi
 
+# ── Live admission on EVERY install, before any mutation ─────────────────────
+# Release-capped units (budget.yaml::release_capped) are never rendered here,
+# so "the services drop-ins already match" says nothing about them. An early
+# return before this check let a deploy stamp success with no live admission
+# at all (crucible-dashboard#1084 review). It reads systemd and the cgroups
+# only; this installer runs no daemon-reload for admission. --restore skips
+# it on purpose (see the flag above); --dry-run changes nothing.
+if [[ $DRY_RUN -eq 0 && $RESTORE -eq 0 ]]; then
+    if ! "$PY" "$HERE/check_memory_budget.py" --preflight --budget "$BUDGET"; then
+        echo "REFUSING to install: live memory admission failed. Nothing was written." >&2
+        exit 1
+    fi
+fi
+
 CHANGED=0
+RECORD_BODY=""
 while IFS='|' read -r unit user high max swapmax; do
     [[ -z "$unit" ]] && continue
-    dir="/etc/systemd/system/${unit}.d"
+    dir="${DROPIN_ROOT}/${unit}.d"
     target="${dir}/${DROPIN_NAME}"
 
     # USER DIRECTIVE: set when budget.yaml declares a per-service user.
@@ -276,12 +295,12 @@ EOF
         if [[ $DRY_RUN -eq 1 ]]; then
             echo "would remove superseded $lpath"
         else
-            verify_live_population
             rm -f "$lpath"
             echo "removed superseded $lpath"
         fi
     done
 
+    RECORD_BODY+="=== ${target}"$'\n'"${rendered}"$'\n'
     if [[ -f "$target" ]] && [[ "$(cat "$target")" == "$rendered" ]]; then
         continue
     fi
@@ -290,7 +309,6 @@ EOF
     if [[ $DRY_RUN -eq 1 ]]; then
         echo "would write $target (MemoryHigh=$high MemoryMax=$max${swapmax:+ MemorySwapMax=$swapmax})"
     else
-        verify_live_population
         mkdir -p "$dir"
         printf '%s\n' "$rendered" > "$target"
         chmod 644 "$target"
@@ -310,7 +328,32 @@ if [[ $DRY_RUN -eq 1 ]]; then
     exit 0
 fi
 
+# write_record: the success record, one atomic temp-then-rename write. Its
+# header names how this render was let in, and the sha256 of the drop-ins that
+# follow it. --restore reads the previous header to say whether it is putting
+# back the render that was last admitted.
+write_record() {
+    local how="$1" digest tmp
+    digest=$(printf '%s' "$RECORD_BODY" | sha256sum | cut -d' ' -f1)
+    mkdir -p "$(dirname "$RECORD")"
+    tmp=$(mktemp "${RECORD}.XXXXXX")
+    { printf '# resource-limits %s %s sha256=%s\n' "$how" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$digest"
+      printf '%s' "$RECORD_BODY"; } > "$tmp"
+    chmod 644 "$tmp"
+    mv -f "$tmp" "$RECORD"
+}
+if [[ $RESTORE -eq 1 ]]; then
+    restored=$(printf '%s' "$RECORD_BODY" | sha256sum | cut -d' ' -f1)
+    if grep -q "^# resource-limits admitted .* sha256=${restored}\$" "$RECORD" 2>/dev/null; then
+        echo "restore: this render is the last admitted one"
+    else
+        echo "restore: WARNING this render is not the last admitted one; nothing admitted it on this run" >&2
+    fi
+fi
+RECORD_HOW=$([[ $RESTORE -eq 1 ]] && echo restored || echo admitted)
+
 if [[ $CHANGED -eq 0 ]]; then
+    write_record "$RECORD_HOW"
     echo "no changes; drop-ins already match budget.yaml"
     exit 0
 fi
@@ -329,6 +372,7 @@ echo "New MemoryMax takes effect on the running cgroup immediately;"
 echo "Restart=/RestartSec= apply to the NEXT start of each unit."
 echo
 echo "Verify with: $HERE/check_memory_budget.py --installed"
+write_record "$RECORD_HOW"
 
 # ── Restart smoke test (alpha-engine-config-I4512) ───────────────────────────
 # A ceiling that permits running but prevents booting is the exact failure mode

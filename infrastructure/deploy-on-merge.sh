@@ -1116,25 +1116,34 @@ revert_to_last_good() {
     # 30404044358, where PR #566's User= migration generated drop-ins
     # referencing nonexistent users, and the rollback's git reset couldn't
     # undo them because the drop-ins live outside the git tree.
+    local restore_failed=0
     if [ -f "$REPO_DIR/infrastructure/dashboard.service" ]; then
         # Older releases still declare the retired runtime healthy only when
         # active. Keep the installed retirement-aware watchdog and budget.
         log "REVERT retained host controls for the retired dashboard"
     else
-        bash "$REPO_DIR/infrastructure/install-resource-limits.sh" >>"$LOG" 2>&1 || true
+        # --restore: render the reverted tree's (admitted) budget WITHOUT live
+        # admission, and fail loudly. A tree older than crucible-dashboard#1084
+        # ignores --restore and admits as before, so the first revert across
+        # that change can refuse here; the failure is logged and alerted, never
+        # swallowed.
+        bash "$REPO_DIR/infrastructure/install-resource-limits.sh" --restore >>"$LOG" 2>&1 || {
+            restore_failed=1
+            log "REVERT: install-resource-limits.sh --restore FAILED at $good — drop-ins may still be $CURRENT_SHA's"
+        }
         bash "$REPO_DIR/infrastructure/install-box-health.sh" >>"$LOG" 2>&1 || true
     fi
     local restart_failed=0
     systemctl restart "${DEPLOY_APPLICATIONS[@]}" >>"$LOG" 2>&1 || restart_failed=1
 
-    if check_deployed_apps " [post-revert]" && [ "$restart_failed" -eq 0 ]; then
+    if check_deployed_apps " [post-revert]" && [ "$restart_failed" -eq 0 ] && [ "$restore_failed" -eq 0 ]; then
         log "REVERT OK — in-service dashboard apps healthy at $good"
     else
-        log "REVERT INCOMPLETE — app restart or health failed at $good (restart_failed=$restart_failed, endpoints=${health_failed:-none})"
+        log "REVERT INCOMPLETE — restore, app restart or health failed at $good (restore_failed=$restore_failed, restart_failed=$restart_failed, endpoints=${health_failed:-none})"
     fi
 
     "$ALERT_PY" -m krepis.alerts publish \
-        --message "dashboard deploy FAILED at $CURRENT_SHA ($reason) — auto-reverted to $good. The merged commit is NOT live; investigate before re-merging." \
+        --message "dashboard deploy FAILED at $CURRENT_SHA ($reason) — auto-reverted to $good$([ "$restore_failed" -eq 1 ] && echo ', but its resource-limit drop-ins could NOT be restored (see the deploy log)'). The merged commit is NOT live; investigate before re-merging." \
         --severity critical --source deploy-on-merge \
         --dedup-key "deploy-revert-$CURRENT_SHA" --dedup-window-min 30 >>"$LOG" 2>&1 || true
     return 1

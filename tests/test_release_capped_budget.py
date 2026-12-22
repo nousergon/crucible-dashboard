@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import json
 import shutil
 import re
 import subprocess
@@ -101,21 +102,24 @@ def test_an_uninstalled_release_unit_still_reserves_its_cap(root):
 
 def test_memory_max_mismatch_refuses(root):
     snapshot, findings = admit(root, spec("30M"), running_gen(root, str(31 * MIB)))
-    expected = f"{GEN}: loaded MemoryMax {31 * MIB} bytes differs from the declared release cap {30 * MIB} bytes"
+    expected = f"release cap unknown: {GEN}: loaded MemoryMax vs declared: mismatch"
     assert expected in findings
-    assert expected in snapshot.findings
+    # A cap fault is admission's, never a population finding: one alert identity, running or not.
+    assert expected not in snapshot.findings
+    assert str(31 * MIB) not in str(snapshot.rows[GEN])
 
 
 @pytest.mark.parametrize("maximum", ["", "infinity"])
 def test_missing_or_unbounded_memory_max_refuses(root, maximum):
     _, findings = admit(root, spec("30M"), running_gen(root, maximum))
-    assert any(f.startswith(f"{GEN}: loaded MemoryMax is ") for f in findings)
+    kind = "infinity" if maximum else "missing"
+    assert f"release cap unknown: {GEN}: loaded MemoryMax: {kind}" in findings
 
 
 def test_installed_but_stopped_unit_with_a_wrong_cap_refuses(root):
     stopped = service(GEN, state="inactive", maximum="infinity")
     snapshot, findings = admit(root, spec("30M"), stopped)
-    assert any(f.startswith(f"{GEN}: loaded MemoryMax is infinity") for f in findings)
+    assert f"release cap unknown: {GEN}: loaded MemoryMax: infinity" in findings
     assert snapshot.findings == []  # holds no memory; refused for admission only
 
 
@@ -123,14 +127,14 @@ def test_unknown_release_unit_refuses(root):
     _, findings = admit(root, spec("30M"), None)
     assert f"{GEN}: no systemd inventory entry" in findings
     _, findings = admit(root, spec("30M"), service(GEN, state="inactive", load="error"))
-    assert f"{GEN}: LoadState error, so its release MemoryMax is unknown" in findings
+    assert f"release cap unknown: {GEN}: LoadState: not_loaded" in findings
 
 
 def test_running_without_a_unit_file_refuses(root):
     cgroup(root, "/gen.service")
     orphan = service(GEN, "/gen.service", load="not-found", maximum="infinity")
     _, findings = admit(root, spec("30M"), orphan)
-    assert any("running without a loaded unit file" in f for f in findings)
+    assert f"release cap unknown: {GEN}: running without a unit file: not_loaded" in findings
 
 
 def test_release_capped_units_are_always_queried(root):
@@ -245,12 +249,12 @@ def test_a_drill_stand_in_is_admitted_at_its_units_cap_while_the_unit_is_stopped
 
 def test_a_stand_in_beside_its_running_unit_refuses(root):
     _, findings = drill(root, production_state="active")
-    assert f"{STAND_IN}: drill stand-in runs while {ROUTER} is active; one reservation cannot hold both" in findings
+    assert f"release cap unknown: {STAND_IN}: production unit running: overlap" in findings
 
 
 def test_a_stand_in_with_another_cap_refuses(root):
     _, findings = drill(root, maximum=str(31 * MIB))
-    assert any(f.startswith(f"{STAND_IN}: loaded MemoryMax {31 * MIB} bytes differs") for f in findings)
+    assert f"release cap unknown: {STAND_IN}: loaded MemoryMax vs declared: mismatch" in findings
 
 
 @pytest.mark.parametrize("name", ["ne-qualify-router-xyz.service", "ne-qualify-router-1fee3f474aff0.service",
@@ -283,8 +287,22 @@ def test_committed_gen_units_declare_their_drill_stand_ins():
 
 
 # ── Live mode: the cap's one home is the unit's own config (Praxis) ─────────
+# Every live test goes through release_cap_verdict(), the one path that admits
+# or refuses a release cap, via reconcile() as production does.
+
+
 WORKER = "worker.service"
 OWNER = "release config deploy.caps"
+
+
+@pytest.fixture(autouse=True)
+def no_retry_wait(monkeypatch):
+    monkeypatch.setattr(memory, "MISMATCH_RETRY_S", 0)
+
+
+@pytest.fixture
+def units(tmp_path_factory):
+    return tmp_path_factory.mktemp("units")
 
 
 def live_spec(*rows):
@@ -292,13 +310,32 @@ def live_spec(*rows):
         {"unit": WORKER, "owner": OWNER, "reason": "cap set by its unit file"}, *rows]}
 
 
-def live_worker(root, maximum=str(60 * MIB), *, high=str(10 * MIB), reload="no", state="active"):
+def worker_only():
+    return {**live_spec(), "release_capped": live_spec()["release_capped"][:1]}
+
+
+def unit_file(units, *, high="10M", maximum="60M", body=None, name=WORKER):
+    path = units / name
+    path.write_text(body if body is not None else
+                    f"[Unit]\nDescription=w\n\n[Service]\nExecStart=/bin/true\nMemoryHigh={high}\nMemoryMax={maximum}\n")
+    return path
+
+
+def live_worker(root, units, maximum=60 * MIB, *, high=10 * MIB, reload="no", state="active",
+                disk=None, kernel_max=None, drop_ins=""):
+    """A worker as systemd reports it. `disk` is the unit file's (high, max); by
+    default it matches the loaded values, as after a successful daemon-reload."""
+    fragment = unit_file(units, high=(disk or (str(high), str(maximum)))[0],
+                         maximum=(disk or (str(high), str(maximum)))[1])
     group = ""
     if state == "active":
-        cgroup(root, "/worker.service")
+        directory = cgroup(root, "/worker.service")
+        (directory / "memory.max").write_text(f"{kernel_max if kernel_max is not None else maximum}\n")
+        (directory / "memory.high").write_text(f"{high}\n")
         group = "/worker.service"
-    return replace(service(WORKER, group, state=state, maximum=maximum),
-                   memory_high=high, need_daemon_reload=reload)
+    return replace(service(WORKER, group, state=state, maximum=str(maximum) if isinstance(maximum, int) else maximum),
+                   memory_high=str(high) if isinstance(high, int) else high, need_daemon_reload=reload,
+                   fragment=str(fragment), drop_in_paths=drop_ins)
 
 
 def admit_live(root, declared_spec, worker):
@@ -307,48 +344,141 @@ def admit_live(root, declared_spec, worker):
     return snapshot, budget.admission_findings(declared_spec, snapshot, 200)
 
 
-def test_t1_1_includes_the_live_worker_cap(root):
+def refused(kind, where):
+    return f"release cap unknown: {WORKER}: {where}: {kind}"
+
+
+def test_t1_1_includes_the_live_worker_cap(root, units):
     """The budget carries no number for a live row, so the T1-1 sum must take the
-    loaded MemoryMax; summing nothing would admit a worker that does not fit."""
-    snapshot, findings = admit_live(root, live_spec(), live_worker(root, str(20 * MIB)))
-    assert findings == [] and snapshot.live_release_caps == {WORKER: 20 * MIB}
-    # 100M service + 30M Gen + 20M worker = 150 MiB > 136 MiB
-    _, findings = admit_live(root, {**live_spec(), "release_capped": live_spec()["release_capped"][:1]},
-                             live_worker(root, str(40 * MIB)))
+    admitted cap; summing nothing would admit a worker that does not fit."""
+    snapshot, findings = admit_live(root, live_spec(), live_worker(root, units, 20 * MIB))
+    assert findings == [] and snapshot.release_caps[WORKER].bytes == 20 * MIB
+    shutil.rmtree(root / "worker.service")
+    _, findings = admit_live(root, worker_only(), live_worker(root, units, 40 * MIB))  # 100 + 40 > 136
     assert findings == ["aggregated application, release-capped and retained resume caps exceed 136 MiB (T1-1)"]
 
 
-def test_live_memory_high_missing_refuses(root):
+@pytest.mark.parametrize("high,kind", [("infinity", "infinity"), ("", "missing")])
+def test_live_memory_high_missing_refuses(root, units, high, kind):
     """A unit file that sets MemoryMax but no MemoryHigh has no reclaim window."""
-    snapshot, findings = admit_live(root, live_spec(), live_worker(root, high="infinity"))
-    expected = f"{WORKER}: loaded MemoryHigh is infinity; its unit file must set a finite cap"
-    assert expected in findings and expected in snapshot.findings
-    _, findings = admit_live(root, live_spec(), live_worker(root, high=""))
-    assert f"{WORKER}: loaded MemoryHigh is missing; its unit file must set a finite cap" in findings
+    _, findings = admit_live(root, live_spec(), live_worker(root, units, high=high, disk=("10M", "60M")))
+    assert refused(kind, "loaded MemoryHigh") in findings
 
 
-@pytest.mark.parametrize("maximum,shown", [("infinity", "infinity"), ("", "missing"), ("2G", "unparsable"),
-                                           ("0", "unparsable")])
-def test_live_memory_max_unknown_refuses_without_echoing_the_value(root, maximum, shown):
-    _, findings = admit_live(root, live_spec(), live_worker(root, maximum))
-    assert f"{WORKER}: loaded MemoryMax is {shown}; its unit file must set a finite cap" in findings
-    assert not any(maximum and maximum != "infinity" and maximum in f for f in findings)
+@pytest.mark.parametrize("maximum,kind", [("infinity", "infinity"), ("", "missing"), ("2G", "unparsable"),
+                                          ("0", "unparsable"), ("1" * 14, "unparsable"), ("1024", "below_page")])
+def test_live_memory_max_unknown_refuses_without_echoing_the_value(root, units, maximum, kind):
+    snapshot, findings = admit_live(root, live_spec(), live_worker(root, units, maximum, disk=("10M", "60M")))
+    assert refused(kind, "loaded MemoryMax") in findings
+    if maximum not in ("", "infinity", "0"):
+        assert not any(maximum in f for f in findings) and maximum not in str(snapshot.rows[WORKER])
 
 
-@pytest.mark.parametrize("reload,shown", [("yes", "yes"), ("", "missing"), ("maybe", "unparsable")])
-def test_need_daemon_reload_refuses_a_live_cap(root, reload, shown):
-    """Between a release's link swap and its daemon-reload the loaded cap is not
-    the unit file's; reserving it would reserve a stale number."""
-    snapshot, findings = admit_live(root, live_spec(), live_worker(root, reload=reload))
-    assert f"{WORKER}: NeedDaemonReload is {shown}, so the loaded caps may not be its unit file's" in findings
-    assert WORKER not in snapshot.live_release_caps
+@pytest.mark.parametrize("reload", ["yes", "", "maybe"])
+def test_need_daemon_reload_refuses_a_live_cap(root, units, reload):
+    """Between a release's link swap and its daemon-reload the loaded cap is not the unit file's."""
+    snapshot, findings = admit_live(root, live_spec(), live_worker(root, units, reload=reload))
+    assert refused("unreloaded", "NeedDaemonReload") in findings
+    assert snapshot.release_caps[WORKER].bytes is None
 
 
 @pytest.mark.parametrize("load", ["not-found", "masked", "error"])
-def test_live_unit_systemd_cannot_load_refuses(root, load):
+def test_live_unit_systemd_cannot_load_refuses(root, units, load):
     """No declared number to fall back on: an unloaded live unit reserves nothing, so it refuses."""
-    _, findings = admit_live(root, live_spec(), replace(live_worker(root, state="inactive"), load=load))
-    assert any(f.startswith(f"{WORKER}: LoadState {load}, so the MemoryMax") for f in findings)
+    _, findings = admit_live(root, live_spec(), replace(live_worker(root, units, state="inactive"), load=load))
+    assert refused("not_loaded", "LoadState") in findings
+
+
+def test_live_memory_high_above_memory_max_refuses(root, units):
+    """MemoryHigh above MemoryMax never throttles: the unit hits the hard cap with no reclaim window."""
+    _, findings = admit_live(root, live_spec(), live_worker(root, units, 40 * MIB, high=50 * MIB))
+    assert refused("high_above_max", "loaded MemoryHigh") in findings
+
+
+def test_stopped_unit_whose_disk_file_differs_from_loaded_is_refused(root, units):
+    """A failed reload after a rollback re-pointed the unit at an OLDER file leaves
+    NeedDaemonReload=no (systemd flags only a newer mtime): the next start would
+    run under a cap nobody reserved."""
+    worker = live_worker(root, units, 60 * MIB, state="inactive", disk=("10M", "40M"))
+    snapshot, findings = admit_live(root, live_spec(), worker)
+    assert refused("mismatch", "loaded MemoryMax vs unit files") in findings
+    assert snapshot.release_caps[WORKER].bytes is None
+
+
+def test_rollback_to_an_older_fragment_with_need_daemon_reload_no_is_refused_while_running(root, units):
+    worker = live_worker(root, units, 60 * MIB, disk=("10M", "40M"))
+    assert worker.need_daemon_reload == "no"
+    _, findings = admit_live(root, live_spec(), worker)
+    assert refused("mismatch", "loaded MemoryMax vs unit files") in findings
+
+
+def test_a_later_drop_in_assignment_wins_over_the_fragment(root, units):
+    drop_in = units / "50-caps.conf"
+    drop_in.write_text("[Service]\nMemoryMax=20M\n")
+    worker = live_worker(root, units, 20 * MIB, disk=("10M", "2G"), drop_ins=str(drop_in))
+    snapshot, findings = admit_live(root, worker_only(), worker)
+    assert findings == [] and snapshot.release_caps[WORKER].bytes == 20 * MIB
+
+
+@pytest.mark.parametrize("line", ["MemoryMax=10%", "MemoryMax=1.5G", "MemoryMax=%i", "MemoryMax=", "MemoryMax=60m",
+                                  "MemoryMax=60M \\"])
+def test_unit_file_forms_this_check_does_not_read_are_refused(root, units, line, monkeypatch):
+    worker = live_worker(root, units, 60 * MIB, state="inactive")
+    unit_file(units, body=f"[Service]\nMemoryHigh=10M\n{line}\n")
+    _, findings = admit_live(root, live_spec(), worker)
+    assert any(f.startswith(f"release cap unknown: {WORKER}: ") and f.endswith(": unparsable") for f in findings)
+
+
+def test_caps_outside_the_service_section_do_not_count(root, units):
+    worker = live_worker(root, units, 60 * MIB, state="inactive")
+    unit_file(units, body="[Unit]\nMemoryMax=60M\n\n[Service]\nMemoryHigh=10M\n")
+    _, findings = admit_live(root, live_spec(), worker)
+    assert refused("mismatch", "loaded MemoryMax vs unit files") in findings
+
+
+def test_drop_in_path_with_whitespace_is_refused(root, units):
+    worker = live_worker(root, units, 60 * MIB, state="inactive", drop_ins=f"{units}/my caps.conf")
+    _, findings = admit_live(root, live_spec(), worker)
+    assert refused("unparsable", "DropInPaths") in findings
+
+
+def test_unreadable_unit_file_is_refused(root, units):
+    """A monitor that cannot read the release's unit files must not call the cap known."""
+    worker = replace(live_worker(root, units, state="inactive"), fragment=str(units / "absent.service"))
+    _, findings = admit_live(root, live_spec(), worker)
+    assert refused("unreadable", "unit files") in findings
+
+
+def test_non_page_aligned_cap_passes(root, units):
+    """The kernel stores whole pages; systemd 252 compares page-aligned values, so must we."""
+    maximum = 20 * MIB + 1000
+    worker = live_worker(root, units, maximum, disk=("10M", str(maximum)),
+                         kernel_max=maximum - maximum % memory._PAGE)
+    snapshot, findings = admit_live(root, worker_only(), worker)
+    assert findings == [] and snapshot.release_caps[WORKER].bytes == maximum
+
+
+def test_transient_kernel_mismatch_passes_and_persistent_one_refuses(root, units, monkeypatch):
+    """systemd may be mid-apply: one re-read after a bounded wait, then refuse."""
+    worker = live_worker(root, units, 20 * MIB, kernel_max=10 * MIB)
+    snapshot, findings = admit_live(root, worker_only(), worker)
+    assert refused("mismatch", "kernel memory.max vs loaded MemoryMax") in findings
+    waits = []
+
+    def settle(seconds):
+        waits.append(seconds)
+        (root / "worker.service" / "memory.max").write_text(f"{20 * MIB}\n")
+    monkeypatch.setattr(memory, "MISMATCH_RETRY_S", 2.0)
+    monkeypatch.setattr(memory.time, "sleep", settle)
+    (root / "worker.service" / "memory.max").write_text(f"{10 * MIB}\n")
+    snapshot, findings = admit_live(root, worker_only(), worker)
+    assert findings == [] and waits == [2.0]
+
+
+def test_kernel_infinity_on_a_running_unit_refuses(root, units):
+    worker = live_worker(root, units, 60 * MIB, kernel_max="max")
+    _, findings = admit_live(root, live_spec(), worker)
+    assert refused("infinity", "kernel memory.max") in findings
 
 
 @pytest.mark.parametrize("extra", [{"memory_max": "2G"}, {"memory_max": "infinity"}])
@@ -361,7 +491,7 @@ def test_live_mode_row_with_numbers_refused(extra):
 
 
 def test_live_row_with_stand_in_refused():
-    """reconcile() admits a stand-in at its unit's declared cap; a live row has none."""
+    """A stand-in is admitted at its unit's declared cap; a live row has none."""
     declared = live_spec()
     declared["release_capped"][0]["stand_in"] = "worker-qualify-"
     with pytest.raises(ValueError, match="live-mode"):
@@ -381,7 +511,7 @@ def test_malformed_live_declaration_refuses(row):
         memory._declared_classes({**spec(), "release_capped": [row]})
 
 
-def test_installed_check_sums_the_live_worker_cap_and_breaches_on_unknown(root, monkeypatch, capsys):
+def installed(monkeypatch):
     args = argparse.Namespace(quiet=True, emit_check=False, dry_run=False, meminfo=None)
     monkeypatch.setattr(budget, "live_ram_mb", lambda _meminfo: 200)
     monkeypatch.setattr(budget, "systemd_show", lambda _unit, prop: str(100 * MIB))
@@ -392,57 +522,138 @@ def test_installed_check_sums_the_live_worker_cap_and_breaches_on_unknown(root, 
     monkeypatch.setattr(budget, "over_provisioned", lambda *a: None)
     monkeypatch.setattr(budget, "unit_uptime_days", lambda *a: 0)
     monkeypatch.setattr(budget, "swap_total_mb", lambda *a: 0)
-    declared = {**live_spec(), "release_capped": live_spec()["release_capped"][:1]}
-    snapshot, _ = admit_live(root, declared, live_worker(root, str(40 * MIB)))
-    assert budget.check_budget(args, declared, snapshot, {}) == 1
+    return args
+
+
+def test_installed_check_sums_the_live_worker_cap(root, units, monkeypatch, capsys):
+    args = installed(monkeypatch)
+    snapshot, _ = admit_live(root, worker_only(), live_worker(root, units, 40 * MIB))
+    assert budget.check_budget(args, worker_only(), snapshot, {}) == 1
+    assert "BREACH: aggregate MemoryMax 140 MB" in capsys.readouterr().err  # 100M service + 40M live worker > 136M
+
+
+def breach_categories(root, units, monkeypatch, capsys, state):
+    shutil.rmtree(root / "worker.service", ignore_errors=True)
+    snapshot, _ = admit_live(root, worker_only(), live_worker(root, units, "infinity", state=state,
+                                                               disk=("10M", "60M")))
+    assert budget.check_budget(installed(monkeypatch), worker_only(), snapshot, {}) == 1
     err = capsys.readouterr().err
-    assert "BREACH: aggregate MemoryMax 140 MB" in err  # 100M service + 40M live worker > 136M
-    # Stopped, so it holds no memory and is no population finding: still a breach.
-    shutil.rmtree(root / "worker.service")
-    snapshot, _ = admit_live(root, declared, live_worker(root, "infinity", state="inactive"))
-    assert snapshot.findings == []
-    assert budget.check_budget(args, declared, snapshot, {}) == 1
-    err = capsys.readouterr().err
-    assert f"BREACH: release cap unknown: {WORKER}: loaded MemoryMax is infinity" in err
-    assert "release-cap-unknown" in err
+    assert f"BREACH: {refused('infinity', 'loaded MemoryMax')}" in err
+    return {line for line in err.splitlines() if line.startswith("box-health-categories:")}, err
 
 
-def test_live_memory_high_above_memory_max_refuses(root):
-    """MemoryHigh above MemoryMax never throttles: the unit hits the hard cap with no reclaim window."""
-    _, findings = admit_live(root, live_spec(), live_worker(root, str(40 * MIB), high=str(50 * MIB)))
-    assert (f"{WORKER}: loaded MemoryHigh is above MemoryMax, so it gives no reclaim window "
-            "before the hard cap") in findings
+def test_cap_fault_keeps_one_alert_category_running_or_stopped(root, units, monkeypatch, capsys):
+    """box_health confirms an alert by its exact category set. A cap fault that read
+    as memory-population-incomplete while a one-shot ran and release-cap-unknown
+    after it exited would never confirm."""
+    running, err = breach_categories(root, units, monkeypatch, capsys, "active")
+    stopped, _ = breach_categories(root, units, monkeypatch, capsys, "inactive")
+    assert running == stopped
+    assert any("release-cap-unknown" in line for line in running)
+    assert "memory-population-incomplete" not in err
 
 
-def test_paused_live_unit_reserves_its_live_cap(root):
-    """A paused live unit skipped the release-capped check, read as unknown and
-    refused every deploy; resuming it must still fit, so its loaded cap is reserved."""
+def test_paused_live_unit_reserves_its_live_cap(root, units):
+    """A paused live unit skipped the cap check, read as unknown and refused every
+    deploy; resuming it must still fit, so its cap is judged and reserved."""
     from infrastructure.workload_pauses import WorkloadPause
     pauses = {WORKER: WorkloadPause(None, "test-approval", "paused")}
-    declared = {**live_spec(), "release_capped": live_spec()["release_capped"][:1]}
-    services = {APP: service(APP, "/app.service"), WORKER: live_worker(root, str(20 * MIB), state="inactive")}
-    snapshot = memory.reconcile(declared, services, pauses, root)
-    assert snapshot.rows[WORKER].state == "declared-off"
-    assert snapshot.live_release_caps == {WORKER: 20 * MIB}
-    assert budget.admission_findings(declared, snapshot, 200) == []
-    services[WORKER] = live_worker(root, str(40 * MIB), state="inactive")  # 100 + 40 > 136
-    snapshot = memory.reconcile(declared, services, pauses, root)
-    assert budget.admission_findings(declared, snapshot, 200) == [
-        "aggregated application, release-capped and retained resume caps exceed 136 MiB (T1-1)"]
-    services[WORKER] = live_worker(root, "infinity", state="inactive")
-    snapshot = memory.reconcile(declared, services, pauses, root)
-    assert (f"{WORKER}: loaded MemoryMax is infinity; its unit file must set a finite cap"
-            in budget.admission_findings(declared, snapshot, 200))
+    for maximum, expected in ((20 * MIB, []),
+                              (40 * MIB, ["aggregated application, release-capped and retained resume caps "
+                                          "exceed 136 MiB (T1-1)"])):
+        services = {APP: service(APP, "/app.service"), WORKER: live_worker(root, units, maximum, state="inactive")}
+        snapshot = memory.reconcile(worker_only(), services, pauses, root)
+        assert snapshot.rows[WORKER].state == "declared-off"
+        assert snapshot.release_caps[WORKER].bytes == maximum
+        assert budget.admission_findings(worker_only(), snapshot, 200) == expected
+    services[WORKER] = live_worker(root, units, "infinity", state="inactive", disk=("10M", "60M"))
+    snapshot = memory.reconcile(worker_only(), services, pauses, root)
+    assert refused("infinity", "loaded MemoryMax") in budget.admission_findings(worker_only(), snapshot, 200)
 
 
-def test_sample_runs_t1_1_with_the_live_worker_cap(root, tmp_path):
+def test_sample_runs_t1_1_with_the_live_worker_cap(root, units, tmp_path):
     """--sample had no T1-1 sum, so a raised but finite live worker cap left no sample finding."""
     meminfo = tmp_path / "meminfo"
     meminfo.write_text(f"MemTotal: {200 * 1024} kB\n")
-    declared = {**live_spec(), "release_capped": live_spec()["release_capped"][:1]}
-    snapshot, _ = admit_live(root, declared, live_worker(root, str(20 * MIB)))
-    assert not any("T1-1" in f for f in budget.memory_sample(declared, snapshot, meminfo)["admission_findings"])
+    snapshot, _ = admit_live(root, worker_only(), live_worker(root, units, 20 * MIB))
+    assert not any("T1-1" in f for f in budget.memory_sample(worker_only(), snapshot, meminfo)["admission_findings"])
     shutil.rmtree(root / "worker.service")
-    snapshot, _ = admit_live(root, declared, live_worker(root, str(40 * MIB)))
+    snapshot, _ = admit_live(root, worker_only(), live_worker(root, units, 40 * MIB))
     assert ("aggregated application, release-capped and retained resume caps exceed 136 MiB (T1-1)"
-            in budget.memory_sample(declared, snapshot, meminfo)["admission_findings"])
+            in budget.memory_sample(worker_only(), snapshot, meminfo)["admission_findings"])
+
+
+@pytest.mark.parametrize("state", ["active", "inactive"])
+def test_sample_record_never_carries_a_rejected_value(root, units, tmp_path, state):
+    """The sample record is journaled and uploaded: a refused cap is recorded by kind only."""
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(f"MemTotal: {200 * 1024} kB\n")
+    rejected = 77777777  # finite, but not what the unit files say
+    snapshot, _ = admit_live(root, worker_only(), live_worker(root, units, rejected, state=state,
+                                                              disk=("10M", "60M")))
+    record = json.dumps(budget.memory_sample(worker_only(), snapshot, meminfo))
+    assert str(rejected) not in record
+    assert refused("mismatch", "loaded MemoryMax vs unit files") in record
+    assert snapshot.rows[WORKER].cap_kind == "mismatch" and snapshot.rows[WORKER].memory_max is None
+
+
+# ── The installer admits on every run; --restore renders without admission ───
+def installer_box(tmp_path):
+    """The real installer beside a checker double, a systemctl double and a tmp drop-in root."""
+    infra = tmp_path / "infra"
+    infra.mkdir()
+    (infra / "install-resource-limits.sh").write_text(INSTALLER.read_text())
+    (infra / "check_memory_budget.py").write_text(
+        "import os, sys\n"
+        "if '--preflight' in sys.argv:\n"
+        "    open(os.environ['PREFLIGHT_LOG'], 'a').write('preflight\\n')\n"
+        "    sys.exit(int(os.environ['PREFLIGHT_RC']))\n")
+    (infra / "generate-box-manifest.py").write_text("")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "systemctl").write_text('#!/bin/sh\nexit "${SYSTEMCTL_RC:-0}"\n')
+    (bin_dir / "systemctl").chmod(0o755)
+    budget_file = tmp_path / "budget.yaml"
+    budget_file.write_text(yaml.safe_dump({"services": [{"unit": APP, "memory_high": "80M", "memory_max": "100M"}]}))
+    env = {**os.environ, "BUDGET": str(budget_file), "DROPIN_ROOT": str(tmp_path / "dropins"),
+           "RUNTIME_DROPIN_ROOT": str(tmp_path / "run"), "RESOURCE_LIMITS_RECORD": str(tmp_path / "state/record"),
+           "PREFLIGHT_LOG": str(tmp_path / "preflight.log"), "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+
+    def run(*args, preflight_rc=0, systemctl_rc=0):
+        return subprocess.run(["bash", str(infra / "install-resource-limits.sh"), *args], capture_output=True,
+                              text=True, env={**env, "PREFLIGHT_RC": str(preflight_rc),
+                                              "SYSTEMCTL_RC": str(systemctl_rc)})
+    return run, budget_file, tmp_path
+
+
+def test_an_installer_whose_drop_ins_already_match_still_runs_preflight(tmp_path):
+    """Release caps are never rendered, so matching drop-ins prove nothing about
+    them: the early return before --preflight let a deploy stamp success with no
+    live admission."""
+    run, _, box = installer_box(tmp_path)
+    first = run()
+    assert first.returncode == 0, first.stderr
+    assert (box / "dropins" / f"{APP}.d" / "99-resource-limits.conf").is_file()
+    refused = run(preflight_rc=1)
+    assert refused.returncode == 1
+    assert "live memory admission failed" in refused.stderr
+    assert (box / "preflight.log").read_text().count("preflight") == 2
+    assert (box / "state/record").read_text().startswith("# resource-limits admitted ")
+
+
+def test_restore_renders_without_admission_and_fails_loudly(tmp_path):
+    """The revert path must put the reverted tree's drop-ins back even when the
+    box fails admission, and must not report success when it could not."""
+    run, budget_file, box = installer_box(tmp_path)
+    assert run().returncode == 0
+    restored = run("--restore", preflight_rc=1)
+    assert restored.returncode == 0, restored.stderr
+    assert "this render is the last admitted one" in restored.stdout
+    assert (box / "preflight.log").read_text().count("preflight") == 1
+    record = (box / "state/record").read_text()
+    assert record.startswith("# resource-limits restored ")
+    budget_file.write_text(yaml.safe_dump({"services": [{"unit": APP, "memory_high": "70M", "memory_max": "90M"}]}))
+    failed = run("--restore", preflight_rc=1, systemctl_rc=1)
+    assert failed.returncode != 0
+    assert "not the last admitted one" in failed.stderr
+    assert (box / "state/record").read_text() == record  # a failed run records nothing
