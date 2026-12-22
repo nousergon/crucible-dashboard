@@ -328,26 +328,35 @@ if [[ $DRY_RUN -eq 1 ]]; then
     exit 0
 fi
 
-# write_record: the success record, one atomic temp-then-rename write. Its
-# header names how this render was let in, and the sha256 of the drop-ins that
-# follow it. --restore reads the previous header to say whether it is putting
-# back the render that was last admitted.
+# write_record: the success record, one atomic temp-then-rename write: a
+# header naming how this render was let in, at which sha (DEPLOY_SHA, set by
+# deploy-on-merge.sh), the last 20 admissions as `# admitted <sha> <utc>
+# sha256=<drop-ins digest>` lines, then the drop-ins themselves. --restore
+# reads the admission lines to say which sha admitted the render it puts back.
+DEPLOY_SHA="${DEPLOY_SHA:-unknown}"
+RENDER_DIGEST=$(printf '%s' "$RECORD_BODY" | sha256sum | cut -d' ' -f1)
 write_record() {
-    local how="$1" digest tmp
-    digest=$(printf '%s' "$RECORD_BODY" | sha256sum | cut -d' ' -f1)
+    local how="$1" now tmp history
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    history=$(grep '^# admitted ' "$RECORD" 2>/dev/null || true)
+    if [[ "$how" == admitted ]]; then
+        history=$(printf '%s\n# admitted %s %s sha256=%s' "$history" "$DEPLOY_SHA" "$now" "$RENDER_DIGEST" \
+                  | sed '/^$/d' | tail -n 20)
+    fi
     mkdir -p "$(dirname "$RECORD")"
     tmp=$(mktemp "${RECORD}.XXXXXX")
-    { printf '# resource-limits %s %s sha256=%s\n' "$how" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$digest"
+    { printf '# resource-limits %s %s %s sha256=%s\n' "$how" "$DEPLOY_SHA" "$now" "$RENDER_DIGEST"
+      [[ -n "$history" ]] && printf '%s\n' "$history"
       printf '%s' "$RECORD_BODY"; } > "$tmp"
     chmod 644 "$tmp"
     mv -f "$tmp" "$RECORD"
 }
 if [[ $RESTORE -eq 1 ]]; then
-    restored=$(printf '%s' "$RECORD_BODY" | sha256sum | cut -d' ' -f1)
-    if grep -q "^# resource-limits admitted .* sha256=${restored}\$" "$RECORD" 2>/dev/null; then
-        echo "restore: this render is the last admitted one"
+    admitted_at=$(sed -n "s/^# admitted \([^ ]*\) .* sha256=${RENDER_DIGEST}\$/\1/p" "$RECORD" 2>/dev/null | tail -1)
+    if [[ -n "$admitted_at" ]]; then
+        echo "restore: this render was admitted at ${admitted_at}"
     else
-        echo "restore: WARNING this render is not the last admitted one; nothing admitted it on this run" >&2
+        echo "restore: WARNING no recorded admission of this render; nothing admitted it on this run" >&2
     fi
 fi
 RECORD_HOW=$([[ $RESTORE -eq 1 ]] && echo restored || echo admitted)

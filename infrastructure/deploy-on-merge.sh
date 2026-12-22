@@ -906,7 +906,7 @@ for _row in "${ROUTED_INSTALLERS[@]}"; do
 
     if [ "$_stale" -eq 0 ]; then
         log "$_name: installed state differs from repo — re-installing"
-        bash "$INFRA/$_name" >>"$LOG" 2>&1 || fail "$_name"
+        DEPLOY_SHA="$CURRENT_SHA" bash "$INFRA/$_name" >>"$LOG" 2>&1 || fail "$_name"
         # Stamp only AFTER a successful run, so a failed install re-runs next
         # deploy instead of being recorded as done.
         [ "$_mode" = "stamp" ] && installer_stamp_write "$_name" "${_inputs[@]}"
@@ -1127,7 +1127,7 @@ revert_to_last_good() {
         # ignores --restore and admits as before, so the first revert across
         # that change can refuse here; the failure is logged and alerted, never
         # swallowed.
-        bash "$REPO_DIR/infrastructure/install-resource-limits.sh" --restore >>"$LOG" 2>&1 || {
+        DEPLOY_SHA="$good" bash "$REPO_DIR/infrastructure/install-resource-limits.sh" --restore >>"$LOG" 2>&1 || {
             restore_failed=1
             log "REVERT: install-resource-limits.sh --restore FAILED at $good — drop-ins may still be $CURRENT_SHA's"
         }

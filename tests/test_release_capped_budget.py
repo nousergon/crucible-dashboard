@@ -406,10 +406,37 @@ def test_stopped_unit_whose_disk_file_differs_from_loaded_is_refused(root, units
 
 
 def test_rollback_to_an_older_fragment_with_need_daemon_reload_no_is_refused_while_running(root, units):
-    worker = live_worker(root, units, 60 * MIB, disk=("10M", "40M"))
+    """The real mechanism: FragmentPath is an /etc link through `current`. A rollback
+    re-points `current` at the older release, then its daemon-reload fails, so
+    systemd still runs the newer caps with NeedDaemonReload=no (the older file's
+    mtime is not newer). Reading through the link sees the older file's caps."""
+    releases = units / "releases"
+    for release, cap in (("new", "20M"), ("old", "15M")):
+        (releases / release / "systemd").mkdir(parents=True)
+        (releases / release / "systemd" / WORKER).write_text(
+            f"[Service]\nExecStart=/bin/true\nMemoryHigh=10M\nMemoryMax={cap}\n")
+    current = units / "current"
+    current.symlink_to(releases / "new")
+    link = units / "etc" / WORKER
+    link.parent.mkdir()
+    link.symlink_to(current / "systemd" / WORKER)
+    worker = replace(live_worker(root, units, 20 * MIB), fragment=str(link))
+    snapshot, findings = admit_live(root, worker_only(), worker)
+    assert findings == [] and snapshot.release_caps[WORKER].bytes == 20 * MIB
+    current.unlink()
+    current.symlink_to(releases / "old")  # rollback re-points `current`; the reload then fails
     assert worker.need_daemon_reload == "no"
-    _, findings = admit_live(root, live_spec(), worker)
+    _, findings = admit_live(root, worker_only(), worker)
     assert refused("mismatch", "loaded MemoryMax vs unit files") in findings
+
+
+def test_running_unit_without_kernel_memory_files_is_refused(root, units):
+    """A cgroup with the memory controller off enforces no cap at all; only a gone
+    cgroup directory means the unit stopped and falls to the stopped rule."""
+    worker = live_worker(root, units, 20 * MIB)
+    (root / "worker.service" / "memory.high").unlink()
+    _, findings = admit_live(root, worker_only(), worker)
+    assert refused("missing", "kernel memory.high") in findings
 
 
 def test_a_later_drop_in_assignment_wins_over_the_fragment(root, units):
@@ -619,10 +646,10 @@ def installer_box(tmp_path):
            "RUNTIME_DROPIN_ROOT": str(tmp_path / "run"), "RESOURCE_LIMITS_RECORD": str(tmp_path / "state/record"),
            "PREFLIGHT_LOG": str(tmp_path / "preflight.log"), "PATH": f"{bin_dir}:{os.environ['PATH']}"}
 
-    def run(*args, preflight_rc=0, systemctl_rc=0):
+    def run(*args, preflight_rc=0, systemctl_rc=0, sha="unknown"):
         return subprocess.run(["bash", str(infra / "install-resource-limits.sh"), *args], capture_output=True,
                               text=True, env={**env, "PREFLIGHT_RC": str(preflight_rc),
-                                              "SYSTEMCTL_RC": str(systemctl_rc)})
+                                              "SYSTEMCTL_RC": str(systemctl_rc), "DEPLOY_SHA": sha})
     return run, budget_file, tmp_path
 
 
@@ -645,15 +672,23 @@ def test_restore_renders_without_admission_and_fails_loudly(tmp_path):
     """The revert path must put the reverted tree's drop-ins back even when the
     box fails admission, and must not report success when it could not."""
     run, budget_file, box = installer_box(tmp_path)
-    assert run().returncode == 0
-    restored = run("--restore", preflight_rc=1)
-    assert restored.returncode == 0, restored.stderr
-    assert "this render is the last admitted one" in restored.stdout
-    assert (box / "preflight.log").read_text().count("preflight") == 1
-    record = (box / "state/record").read_text()
-    assert record.startswith("# resource-limits restored ")
+    good = budget_file.read_text()
+    assert run(sha="good").returncode == 0
+    # The failing deploy's own install was admitted before its health check failed.
     budget_file.write_text(yaml.safe_dump({"services": [{"unit": APP, "memory_high": "70M", "memory_max": "90M"}]}))
-    failed = run("--restore", preflight_rc=1, systemctl_rc=1)
+    assert run(sha="bad").returncode == 0
+    budget_file.write_text(good)  # the revert's git reset
+    restored = run("--restore", preflight_rc=1, sha="good")
+    assert restored.returncode == 0, restored.stderr
+    assert "this render was admitted at good" in restored.stdout
+    assert (box / "preflight.log").read_text().count("preflight") == 2  # the restore did not admit
+    record = (box / "state/record").read_text()
+    assert record.startswith("# resource-limits restored good ")
+    again = run("--restore", preflight_rc=1, sha="good")  # still known after a restore
+    assert "this render was admitted at good" in again.stdout
+    record = (box / "state/record").read_text()
+    budget_file.write_text(yaml.safe_dump({"services": [{"unit": APP, "memory_high": "60M", "memory_max": "80M"}]}))
+    failed = run("--restore", preflight_rc=1, systemctl_rc=1, sha="never")
     assert failed.returncode != 0
-    assert "not the last admitted one" in failed.stderr
+    assert "no recorded admission of this render" in failed.stderr
     assert (box / "state/record").read_text() == record  # a failed run records nothing

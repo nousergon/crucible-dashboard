@@ -60,8 +60,11 @@ _LOGIN_CHILD = re.compile(r"user@[0-9]+\.service|session-[A-Za-z0-9]+\.scope")
 # the inventory. A release-capped unit is listed even before its release is
 # installed: systemd then answers LoadState=not-found, which is a known absence.
 _MANDATORY_CLASSES = {"application", "batch", "release-capped"}
-_SIZE = re.compile(r"([1-9][0-9]*)([KMG]?)", re.ASCII)
-_SIZE_UNITS = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3}
+# One size grammar for budget.yaml caps and unit-file caps: a positive decimal
+# of at most 13 digits (1 TiB is 13), checked before int(), and systemd's
+# parse_size() suffixes (base 1024). Any other form is refused, not guessed.
+_SIZE = re.compile(r"([1-9][0-9]{0,12})([KMGT]?)", re.ASCII)
+_SIZE_UNITS = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
 _SETTLE_ATTEMPTS = 5
 _SETTLE_DELAY_S = 0.1
 
@@ -797,10 +800,6 @@ _PAGE = os.sysconf("SC_PAGE_SIZE")
 # Loaded byte limits: a positive decimal of at most 13 digits (1 TiB is 13),
 # checked before int(). `infinity` and a missing value are their own kinds.
 _LOADED_BYTES = re.compile(r"[1-9][0-9]{0,12}", re.ASCII)
-# systemd parse_size() suffixes (base 1024). Any other unit-file form, such as a
-# percentage, a fraction, a specifier or an empty assignment, is refused.
-_UNIT_SIZE = re.compile(r"([1-9][0-9]{0,12})([KMGT]?)", re.ASCII)
-_UNIT_SIZE_UNITS = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
 _CAP_KEYS = ("MemoryMax", "MemoryHigh")
 _KERNEL_FILES = {"MemoryMax": "memory.max", "MemoryHigh": "memory.high"}
 #: Bounded wait before the one re-read of a mismatch (systemd may be mid-apply).
@@ -880,22 +879,30 @@ def _on_disk_caps(service: Service) -> dict[str, int | None]:
             if value == "infinity":
                 caps[key] = None
                 continue
-            match = _UNIT_SIZE.fullmatch(value)
+            match = _SIZE.fullmatch(value)
             if match is None:  # empty, percentage, fraction, specifier, other suffix
                 raise _Refused("unparsable", f"on-disk {key}")
-            caps[key] = int(match.group(1)) * _UNIT_SIZE_UNITS[match.group(2)]
+            caps[key] = int(match.group(1)) * _SIZE_UNITS[match.group(2)]
     return caps
 
 
 def _kernel_caps(root: Path, group: str) -> dict[str, int] | None:
-    """memory.max/memory.high the kernel enforces now; None if the cgroup is gone."""
+    """memory.max/memory.high the kernel enforces now; None only if the cgroup
+    directory itself is gone (the unit stopped). A cgroup without the files
+    (memory controller off) enforces no cap and refuses."""
     caps: dict[str, int] = {}
+    try:
+        directory = cgroup_path(root, group)
+    except ValueError:
+        raise _Refused("unparsable", "ControlGroup") from None
     for key, name in _KERNEL_FILES.items():
         try:
-            raw = (cgroup_path(root, group) / name).read_text().strip()
+            raw = (directory / name).read_text().strip()
         except FileNotFoundError:
-            return None
-        except (OSError, ValueError):
+            if not directory.is_dir():
+                return None
+            raise _Refused("missing", f"kernel {name}") from None
+        except OSError:
             raise _Refused("unreadable", f"kernel {name}") from None
         if raw == "max":
             raise _Refused("infinity", f"kernel {name}")
