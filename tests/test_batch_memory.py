@@ -964,3 +964,36 @@ def test_each_template_instance_reserves_its_own_cap(environment, tmp_path, unit
     snapshot = reconcile(environment, tmp_path)
     assert set(snapshot.self_capped) == {PING, other}
     assert budget.batch_capacity(SPEC, snapshot, 500).required_bytes == (160 + 2 * 48) * MIB
+# ── 2026-12-21 22:26Z: Healthchecks ping instances refused every dashboard deploy ─
+# ("one-shot has no peak/headroom declaration"). With no row, each instance is
+# admitted on its template's loaded caps, judged and reserved per instance.
+def test_installed_healthchecks_instance_without_a_row_is_admitted_and_reserved(
+        environment, tmp_path, units, monkeypatch):
+    committed = yaml.safe_load((Path(__file__).parent.parent / "infrastructure" / "systemd" / "resource-limits"
+                                / "budget.yaml").read_text())
+    names = ("healthchecks-ok@praxis-beat.service", "healthchecks-ok@praxis-deploy.service")
+    assert not {row["unit"] for row in committed["release_capped"]} & set(names)
+    _, services, _ = environment
+    for name in names:
+        services[name] = self_capped_oneshot(units, monkeypatch, name)
+    snapshot = reconcile(environment, tmp_path)
+    assert all(snapshot.rows[name].classification == "release-capped" for name in names)
+    assert set(snapshot.self_capped) == set(names)
+    assert budget.batch_capacity(SPEC, snapshot, 500).required_bytes == (160 + 2 * 48) * MIB
+    assert budget.admission_findings(SPEC, snapshot, 500) == []
+
+
+def test_self_capped_oneshots_that_together_exceed_the_room_are_refused(environment, tmp_path, units, monkeypatch):
+    """Self-capped units never bypass the total: each fits alone, together they do not."""
+    _, services, _ = environment
+    names = [f"healthchecks-ok@job{index}.service" for index in range(3)]
+    for name in names:
+        services[name] = self_capped_oneshot(units, monkeypatch, name, maximum="1G", loaded=1024 * MIB)
+    snapshot = reconcile(environment, tmp_path)
+    assert set(snapshot.self_capped) == set(names)
+    capacity = budget.batch_capacity(SPEC, snapshot, 500)
+    assert capacity.required_bytes == (160 + 3 * 1024) * MIB
+    assert capacity.headroom_bytes is not None and capacity.required_bytes > capacity.headroom_bytes
+    findings = budget.admission_findings(SPEC, snapshot, 500)
+    assert any(f.startswith(f"timer-job caps total {160 + 3 * 1024} MiB against at most") and
+               "of application headroom" in f for f in findings)
