@@ -202,6 +202,18 @@ if [[ $DRY_RUN -eq 0 && $RESTORE -eq 0 ]]; then
     fi
 fi
 
+# The admission history, read ONCE and before any write: a missing or
+# unreadable record is a warning, never a failure, because the revert path
+# needs a last-good tree, not a record (crucible-dashboard#1084 review).
+RECORD_ADMISSIONS=""
+if [[ $DRY_RUN -eq 0 ]]; then
+    if [[ -r "$RECORD" ]]; then
+        RECORD_ADMISSIONS=$(grep '^# admitted ' "$RECORD" || true)
+    else
+        echo "WARNING: no readable admission record at $RECORD; starting a new one" >&2
+    fi
+fi
+
 CHANGED=0
 RECORD_BODY=""
 while IFS='|' read -r unit user high max swapmax; do
@@ -333,12 +345,13 @@ fi
 # deploy-on-merge.sh), the last 20 admissions as `# admitted <sha> <utc>
 # sha256=<drop-ins digest>` lines, then the drop-ins themselves. --restore
 # reads the admission lines to say which sha admitted the render it puts back.
+# It is called only after a successful daemon-reload, so a record never claims
+# a render systemd has not loaded.
 DEPLOY_SHA="${DEPLOY_SHA:-unknown}"
 RENDER_DIGEST=$(printf '%s' "$RECORD_BODY" | sha256sum | cut -d' ' -f1)
 write_record() {
-    local how="$1" now tmp history
+    local how="$1" now tmp history="$RECORD_ADMISSIONS"
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    history=$(grep '^# admitted ' "$RECORD" 2>/dev/null || true)
     if [[ "$how" == admitted ]]; then
         history=$(printf '%s\n# admitted %s %s sha256=%s' "$history" "$DEPLOY_SHA" "$now" "$RENDER_DIGEST" \
                   | sed '/^$/d' | tail -n 20)
@@ -346,13 +359,16 @@ write_record() {
     mkdir -p "$(dirname "$RECORD")"
     tmp=$(mktemp "${RECORD}.XXXXXX")
     { printf '# resource-limits %s %s %s sha256=%s\n' "$how" "$DEPLOY_SHA" "$now" "$RENDER_DIGEST"
-      [[ -n "$history" ]] && printf '%s\n' "$history"
+      if [[ -n "$history" ]]; then printf '%s\n' "$history"; fi
       printf '%s' "$RECORD_BODY"; } > "$tmp"
     chmod 644 "$tmp"
     mv -f "$tmp" "$RECORD"
 }
 if [[ $RESTORE -eq 1 ]]; then
-    admitted_at=$(sed -n "s/^# admitted \([^ ]*\) .* sha256=${RENDER_DIGEST}\$/\1/p" "$RECORD" 2>/dev/null | tail -1)
+    admitted_at=""
+    while read -r _hash _word sha _when digest; do
+        [[ "$digest" == "sha256=${RENDER_DIGEST}" ]] && admitted_at="$sha"
+    done <<< "$RECORD_ADMISSIONS"
     if [[ -n "$admitted_at" ]]; then
         echo "restore: this render was admitted at ${admitted_at}"
     else
@@ -361,14 +377,19 @@ if [[ $RESTORE -eq 1 ]]; then
 fi
 RECORD_HOW=$([[ $RESTORE -eq 1 ]] && echo restored || echo admitted)
 
+# daemon-reload on EVERY run, changed or not. The drop-ins are written before
+# the reload, so after a failed reload a retry finds them "already matching"
+# while systemd still holds the old limits; an early success there recorded a
+# restore or an admission systemd never loaded (crucible-dashboard#1084
+# review). Reloading is idempotent, and set -e stops before any record.
+systemctl daemon-reload
+echo "daemon-reload done."
+
 if [[ $CHANGED -eq 0 ]]; then
     write_record "$RECORD_HOW"
     echo "no changes; drop-ins already match budget.yaml"
     exit 0
 fi
-
-systemctl daemon-reload
-echo "daemon-reload done."
 
 # Regenerate the watchdog's service/port manifest from the same budget.yaml, so
 # adding a service to the budget also puts it under box_health.sh coverage.

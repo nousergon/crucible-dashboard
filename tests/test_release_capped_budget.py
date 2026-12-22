@@ -692,3 +692,67 @@ def test_restore_renders_without_admission_and_fails_loudly(tmp_path):
     assert failed.returncode != 0
     assert "no recorded admission of this render" in failed.stderr
     assert (box / "state/record").read_text() == record  # a failed run records nothing
+
+
+# ── The re-read is judged afresh, and its bytes are the published cap ────────
+def test_sample_publishes_the_cap_the_re_read_admitted(root, units, tmp_path):
+    """Praxis links new caps before daemon-reload, so a sample can read the old
+    loaded cap, then the new one on the re-read. The verdict reserved 30 MiB
+    while the record published the rejected value with cap_kind ok."""
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(f"MemTotal: {200 * 1024} kB\n")
+    stale = live_worker(root, units, 22 * MIB, disk=("10M", "30M"), kernel_max=22 * MIB)
+    fresh = live_worker(root, units, 30 * MIB)  # reloaded: loaded = disk = kernel
+    services = {APP: service(APP, "/app.service"), WORKER: stale}
+    snapshot = memory.reconcile(worker_only(), services, {}, root, refresh=lambda _unit: fresh)
+    assert snapshot.release_caps[WORKER].bytes == 30 * MIB
+    assert (snapshot.rows[WORKER].memory_max, snapshot.rows[WORKER].cap_kind) == (str(30 * MIB), "ok")
+    record = json.dumps(budget.memory_sample(worker_only(), snapshot, meminfo))
+    assert str(30 * MIB) in record and str(22 * MIB) not in record
+
+
+def test_a_one_shot_that_starts_during_the_re_read_gets_the_kernel_check(root, units):
+    """praxis-beat can start inside the 2 s wait. The re-read kept the first
+    `running`, so a now-running unit with memory.max=max was admitted."""
+    row = worker_only()["release_capped"][0]
+    stopped = live_worker(root, units, 20 * MIB, state="inactive", disk=("10M", "30M"))
+    started = live_worker(root, units, 30 * MIB, kernel_max="max")
+    verdict = memory.release_cap_verdict(row, stopped, root, running=False, reread=lambda: started)
+    assert (verdict.kind, verdict.where, verdict.bytes) == ("infinity", "kernel memory.max", None)
+
+
+def test_a_running_unit_without_a_control_group_is_refused(root, units):
+    row = worker_only()["release_capped"][0]
+    verdict = memory.release_cap_verdict(row, replace(live_worker(root, units, 30 * MIB), group=""), root,
+                                         running=True)
+    assert (verdict.kind, verdict.where) == ("missing", "ControlGroup")
+
+
+# ── The installer records success only after systemd reloaded the render ─────
+@pytest.mark.parametrize("mode,how", [(("--restore",), "restored"), ((), "admitted")])
+def test_a_retry_after_a_failed_reload_records_nothing_until_the_reload_succeeds(tmp_path, mode, how):
+    """Drop-ins are written before daemon-reload. After a failed reload, a retry
+    found them 'already matching', exited 0 and recorded success for limits
+    systemd never loaded."""
+    run, budget_file, box = installer_box(tmp_path)
+    assert run(sha="good").returncode == 0
+    record = (box / "state/record").read_text()
+    budget_file.write_text(yaml.safe_dump({"services": [{"unit": APP, "memory_high": "70M", "memory_max": "90M"}]}))
+    assert run(*mode, systemctl_rc=1, sha="next").returncode != 0
+    retry = run(*mode, systemctl_rc=1, sha="next")
+    assert retry.returncode != 0
+    assert (box / "state/record").read_text() == record
+    assert run(*mode, sha="next").returncode == 0
+    assert (box / "state/record").read_text().startswith(f"# resource-limits {how} next ")
+
+
+def test_restore_without_an_admission_record_warns_and_restores(tmp_path):
+    """The revert needs a last-good tree, not a record: `sed | tail` on a missing
+    record exited 1 with empty stderr after the drop-ins were written."""
+    run, _, box = installer_box(tmp_path)
+    restored = run("--restore", preflight_rc=1, sha="good")
+    assert restored.returncode == 0, restored.stderr
+    assert "no readable admission record" in restored.stderr
+    assert "no recorded admission of this render" in restored.stderr
+    assert (box / "dropins" / f"{APP}.d" / "99-resource-limits.conf").is_file()
+    assert (box / "state/record").read_text().startswith("# resource-limits restored good ")

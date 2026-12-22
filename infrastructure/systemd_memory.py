@@ -46,6 +46,11 @@ _STOPPING_ACTIVE = {"deactivating"}
 # sat there in 199 of 288 samples, and each read as "activating service has no
 # readable ControlGroup", so emit-service-memory exited 2 (incomplete sample).
 _NO_PROCESS_SUBSTATES = {"exited", "auto-restart"}
+
+
+def _consuming(service: Service) -> bool:
+    """systemd says the unit has processes (active, not between runs)."""
+    return service.active not in _INACTIVE and service.substate not in _NO_PROCESS_SUBSTATES
 _LOCAL_UNITS = ("/etc/systemd/system/", "/run/systemd/system/", "/usr/local/lib/systemd/system/")
 # Running work is measured load, not a reason to refuse (Brian, 2026-12-02,
 # alpha-engine-config-I15079 option A). The box is never quiet: the deploy runs
@@ -932,7 +937,9 @@ def _live_cap(service: Service, root: Path, running: bool) -> int:
     for key in _CAP_KEYS:
         if on_disk[key] != loaded[key]:
             raise _Refused("mismatch", f"loaded {key} vs unit files")
-    if running and service.group:
+    if running:
+        if not service.group:  # no cgroup to read: the kernel cap is unverified
+            raise _Refused("missing", "ControlGroup")
         kernel = _kernel_caps(root, service.group)
         for key in _CAP_KEYS if kernel is not None else ():
             assert kernel is not None
@@ -963,12 +970,15 @@ def release_cap_verdict(
     `row` is the budget row; `unit` names a qualification-drill stand-in of it
     (`stand_in`, with its `production` unit), else the row's own unit. A
     mismatch is read once more after MISMATCH_RETRY_S, with `reread` giving
-    systemd's current view, before it refuses.
+    systemd's current view, before it refuses. The re-read is judged afresh:
+    a unit that started during the wait gets the kernel comparison. The
+    verdict's bytes come from the read it admitted, and are the only value a
+    caller may publish.
     """
     name = unit or row["unit"]
     declared = release_cap_bytes(row)
 
-    def decide(current: Service | None) -> CapVerdict:
+    def decide(current: Service | None, running: bool) -> CapVerdict:
         try:
             if current is None:
                 raise _Refused("not_loaded", "systemd inventory")
@@ -983,10 +993,11 @@ def release_cap_verdict(
         except _Refused as refused:
             return CapVerdict(name, None, refused.kind, refused.where)
 
-    verdict = decide(service)
+    verdict = decide(service, running)
     if verdict.kind == "mismatch":
         time.sleep(MISMATCH_RETRY_S)
-        verdict = decide(reread() if reread is not None else service)
+        current = reread() if reread is not None else service
+        verdict = decide(current, running or (current is not None and _consuming(current)))
     return verdict
 
 
@@ -1163,7 +1174,7 @@ def _batch_membership(
             issue = f"ControlGroup {service.group!r} is not below the batch slice ControlGroup"
         elif not service.group and (
             service.main_pid
-            or (service.active not in _INACTIVE and service.substate not in _NO_PROCESS_SUBSTATES)
+            or _consuming(service)
         ):
             issue = "live batch member has no ControlGroup"
         elif probe and (service.group or service.active not in _INACTIVE):
@@ -1367,7 +1378,7 @@ def reconcile(
                 findings.append(f"{unit}: application has no cgroup and is not verified paused")
         elif path is None:
             findings.append(f"{unit}: {service.active} service has no readable ControlGroup")
-        consuming = service.active not in _INACTIVE and service.substate not in _NO_PROCESS_SUBSTATES
+        consuming = _consuming(service)
         live = path is not None or consuming
         installed_application = (
             service.fragment.startswith(_LOCAL_UNITS) or bool(service.triggered_by & declared_timers)
@@ -1387,8 +1398,9 @@ def reconcile(
             assert capped is not None
             verdict = judge_cap(unit, capped, service, live, stand_in_for is not None)
             cap_kind = verdict.kind
-            if not verdict.ok or service.load != "loaded":
-                live_max = None  # a rejected value is never recorded
+            # The verdict is the one source of the published cap: its bytes come
+            # from the read it admitted, never from an earlier, rejected read.
+            live_max = str(verdict.bytes) if verdict.ok and service.load == "loaded" else None
         rows[unit] = Observation(category, state, group, working, live_max, reason, service.load, cap_kind)
 
     last = inventory.sample(outer, applications, measure_charge)
