@@ -1,15 +1,7 @@
-# pip-audit ignore list (nousergon/alpha-engine-config#2342)
-# Every entry below MUST carry a dated rationale comment directly above it.
-# No blanket suppression — each accepted advisory is named individually.
-# Format:
-#   # <rationale> — accepted 2026-07-12, revisit <YYYY-MM-DD or "when a fix is released">
-#   <VULN-ID>
-#
-# No entries as of 2026-07-12: a full `pip install -r requirements.txt` +
-# `pip-audit` run against this repo's floor pins (Python 3.12, matching CI's
-# actions/setup-python version) resolved 103 packages and reported zero
-# known vulnerabilities. requirements.txt uses loose `>=` floors throughout,
-# so pip resolved every dependency to its current latest patched release.
-# This file exists so the ci.yml ignore-file plumbing (config#2342) has a
-# stable target; add dated entries here if/when pip-audit surfaces a finding
-# that can't be safely fixed by a version bump.
+# Accepted pip-audit advisories. Each one needs the owner's approval, a reason above it and an end date.
+# Format: <ID> until=YYYY-MM-DD. From that date (UTC) the audit fails on it again; a line without a date fails CI.
+
+# Pillow 13.0.0 (the newest release) crashes in ImageMath integer division. No fixed version exists yet.
+# Pillow is here only because Streamlit requires it; no installed package imports ImageMath.
+# Approved by the owner on 2026-12-22 for 14 days. Delete this when a fixed Pillow ships.
+CVE-2026-137940 until=2027-01-05
