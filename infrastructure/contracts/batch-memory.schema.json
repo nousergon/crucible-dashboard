@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Systemd batch memory profile v1",
-  "description": "The consumer additionally verifies cap ordering, ownership and membership across groups and the application budget.",
+  "description": "The consumer additionally verifies cap ordering, ownership and membership across groups and the application budget. A member may be named before its unit is installed.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "expected_ram_mib", "groups"],
