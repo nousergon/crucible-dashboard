@@ -115,7 +115,17 @@ def interpret(envelope: dict | None, *, check_id: str, now: datetime) -> CheckRe
                            f"{summary} (no parseable ran_at)", None,
                            cadence, envelope.get("deep_link"), findings)
 
-    if now - ran_at > timedelta(minutes=cadence * STALE_CADENCE_MULTIPLE):
+    stale_after = ran_at + timedelta(minutes=cadence * STALE_CADENCE_MULTIPLE)
+    if envelope.get("valid_until") is not None:
+        # The check's own limit (its period plus grace). It can only shorten ours.
+        valid_until = _parse_iso(envelope["valid_until"])
+        if valid_until is None:
+            return CheckResult(check_id, label, STATUS_UNREADABLE,
+                               f"{summary} (no parseable valid_until)", ran_at,
+                               cadence, envelope.get("deep_link"), findings)
+        stale_after = min(stale_after, valid_until)
+
+    if now > stale_after:
         age_h = (now - ran_at).total_seconds() / 3600
         return CheckResult(
             check_id, label, STATUS_STALE,
