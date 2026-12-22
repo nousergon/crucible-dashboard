@@ -1438,14 +1438,14 @@ release_capped:
   # NeedDaemonReload=yes, and reserves the loaded MemoryMax: the worker in the
   # T1-1 sum, the two one-shots in batch headroom whether running or not.
   - unit: praxis.service
-    owner: system-ops praxis/config.yaml deploy.caps
+    owner: &praxis_caps system-ops praxis/config.yaml deploy.caps
     reason: Praxis always-on worker; MemoryHigh/MemoryMax rendered into its unit file from the owner.
   - unit: praxis-deploy.service
-    owner: system-ops praxis/config.yaml deploy.caps
+    owner: *praxis_caps
     oneshot: true
     reason: Praxis release deploy one-shot (build, render, activate); caps rendered from the owner.
   - unit: praxis-beat.service
-    owner: system-ops praxis/config.yaml deploy.caps
+    owner: *praxis_caps
     oneshot: true
     reason: Praxis scheduler beat one-shot; caps rendered from the owner.
 
