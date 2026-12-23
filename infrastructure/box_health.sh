@@ -2061,7 +2061,7 @@ box_health_alert_class() {
 }
 KREPIS_ALERT_CLASS=""
 krepis_alert_class_arg() {
-    if [ -z "$KREPIS_ALERT_CLASS" ]; then
+    if [ -z "${KREPIS_ALERT_CLASS:-}" ]; then
         KREPIS_ALERT_CLASS=0
         "$ALERT_PY" -c 'import inspect, krepis.alerts as a; raise SystemExit(0 if "alert_class" in inspect.signature(a.publish).parameters else 1)' \
             </dev/null >/dev/null 2>&1 && KREPIS_ALERT_CLASS=1
@@ -2274,8 +2274,10 @@ publish_page() {
     if krepis_publish_lifecycle_args; then
         _lifecycle=(--state "$_state" --identity-key "$dkey")
     fi
+    # No class on the channel fallback: that page is the INVARIANT below
+    # (console_route_fallback), and a row must never turn it back into "stored".
     local _class=()
-    if [ "$severity" = "critical" ] && krepis_alert_class_arg; then
+    if [ "$severity" = "critical" ] && [ -z "${BOX_HEALTH_CHANNEL_FALLBACK:-}" ] && krepis_alert_class_arg; then
         _class=(--alert-class "$(box_health_alert_class "$dkey")")
     fi
     if ! "$ALERT_PY" -m krepis.alerts publish \
@@ -2304,6 +2306,8 @@ publish_page() {
 # mode is "nothing was sent" is a silent swallow wearing a routing decision's
 # clothes; this is what makes it a routing decision.
 console_route_fallback() {
+    # Seen by publish_page (bash dynamic scope): these pages carry no send class.
+    local BOX_HEALTH_CHANNEL_FALLBACK=1
     local i=0
     while [ "$i" -lt "${#CONSOLE_PAGE_DKEY[@]}" ]; do
         publish_page "${CONSOLE_PAGE_SEV[$i]}" "${CONSOLE_PAGE_WIN[$i]}" \

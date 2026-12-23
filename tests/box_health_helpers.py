@@ -186,6 +186,8 @@ LIFECYCLE_FUNCTIONS = (
     "clear_destination",
     "krepis_supports_publish_lifecycle",
     "krepis_publish_lifecycle_args",
+    "box_health_alert_class",
+    "krepis_alert_class_arg",
     "alerted_state_prior",
     "alerted_state_lifecycle",
     "alerted_state_write",
