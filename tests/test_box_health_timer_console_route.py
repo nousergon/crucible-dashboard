@@ -65,6 +65,7 @@ def test_console_unavailable_falls_back_to_the_channel() -> None:
     pubs = run.publish_calls
     assert len(pubs) == 1, pubs
     assert "--destination" not in pubs[0], "fallback must be a normal channel page"
+    assert "--alert-class" not in pubs[0], "a send class would let a stored row drop the fallback page"
     assert "falling back to the channel" in run.proc.stderr
 
 

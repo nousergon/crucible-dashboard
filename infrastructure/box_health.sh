@@ -2046,6 +2046,29 @@ krepis_publish_lifecycle_args() {
     [ "$KREPIS_PUBLISH_LIFECYCLE" = "1" ]
 }
 
+# box_health_alert_class DKEY — the condition a critical page names, so this
+# component's registry row decides whether it reaches a person (krepis send
+# gate): a failed timer is stored, a service down, memory pressure or a full
+# disk pages. Probed like the lifecycle pair: an older krepis pages as before.
+box_health_alert_class() {
+    case "${1#boxhealth-*-}" in
+        timerfail-*) echo box_health.timer_failed ;;
+        service_*) echo box_health.service_down ;;
+        memory_*) echo box_health.memory_pressure ;;
+        disk_critical*) echo box_health.disk_critical ;;
+        *) echo box_health.other ;;
+    esac
+}
+KREPIS_ALERT_CLASS=""
+krepis_alert_class_arg() {
+    if [ -z "${KREPIS_ALERT_CLASS:-}" ]; then
+        KREPIS_ALERT_CLASS=0
+        "$ALERT_PY" -c 'import inspect, krepis.alerts as a; raise SystemExit(0 if "alert_class" in inspect.signature(a.publish).parameters else 1)' \
+            </dev/null >/dev/null 2>&1 && KREPIS_ALERT_CLASS=1
+    fi
+    [ "$KREPIS_ALERT_CLASS" = "1" ]
+}
+
 # alerted_state_prior — rows written by the previous run, or empty.
 # Empty is a valid, expected state (first run after a deploy, reboot, or a
 # recreated state dir) and means exactly "nothing was alerted": everything
@@ -2251,6 +2274,12 @@ publish_page() {
     if krepis_publish_lifecycle_args; then
         _lifecycle=(--state "$_state" --identity-key "$dkey")
     fi
+    # No class on the channel fallback: that page is the INVARIANT below
+    # (console_route_fallback), and a row must never turn it back into "stored".
+    local _class=()
+    if [ "$severity" = "critical" ] && [ -z "${BOX_HEALTH_CHANNEL_FALLBACK:-}" ] && krepis_alert_class_arg; then
+        _class=(--alert-class "$(box_health_alert_class "$dkey")")
+    fi
     if ! "$ALERT_PY" -m krepis.alerts publish \
         --message "$msg" \
         --severity "$severity" \
@@ -2258,6 +2287,7 @@ publish_page() {
         --dedup-key "$dedup_dkey" \
         --dedup-window-min "$dedup_min" \
         ${_lifecycle[@]+"${_lifecycle[@]}"} \
+        ${_class[@]+"${_class[@]}"} \
         ${_route[@]+"${_route[@]}"} </dev/null; then
         echo "box_health: $severity publish failed" >&2
         if [ "$severity" = "critical" ]; then
@@ -2276,6 +2306,8 @@ publish_page() {
 # mode is "nothing was sent" is a silent swallow wearing a routing decision's
 # clothes; this is what makes it a routing decision.
 console_route_fallback() {
+    # Seen by publish_page (bash dynamic scope): these pages carry no send class.
+    local BOX_HEALTH_CHANNEL_FALLBACK=1
     local i=0
     while [ "$i" -lt "${#CONSOLE_PAGE_DKEY[@]}" ]; do
         publish_page "${CONSOLE_PAGE_SEV[$i]}" "${CONSOLE_PAGE_WIN[$i]}" \
@@ -2351,6 +2383,8 @@ publish_console_pages() {
     if ! krepis_supports_console_only; then
         echo "box_health: installed krepis has no console_only destination — sending ${#CONSOLE_PAGE_DKEY[@]} page(s) to the channel" >&2
         route=""
+        # The channel stands in for the console here too: no send class.
+        local BOX_HEALTH_CHANNEL_FALLBACK=1
     fi
     while [ "$i" -lt "${#CONSOLE_PAGE_DKEY[@]}" ]; do
         publish_page "${CONSOLE_PAGE_SEV[$i]}" "${CONSOLE_PAGE_WIN[$i]}" \
