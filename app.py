@@ -608,7 +608,7 @@ def _build_navigation():
             ),
             # Renamed from "System Health" (page retired — console-IA phase
             # 2a, config#1987): this host now carries the agent-fleet
-            # surfaces (SF/CI Watch, Backlog Groom, Merged PRs). Filename
+            # surfaces (SF/CI Watch, Backlog Groom). Filename
             # stays host_system_health.py — the Fleet Status deep-link
             # `/host_system_health?tab=Backlog+Groom` is pinned by tests.
             page("host_system_health.py", "Agent Fleet", "🦾"),

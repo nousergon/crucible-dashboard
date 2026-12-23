@@ -23,7 +23,6 @@ render_host(
         # would move the slug onto the host and break the deep-link guard.
         ("Watch Status", "37_Watch_Status.py"),
         ("Backlog Groom", "42_Backlog_Groom.py"),
-        ("Merged PRs", "47_Merged_PRs.py"),
         # config#2709 — structured per-cycle sweep stats (bucket trends,
         # merge throughput by path, review-gate verdicts) as a companion to
         # Backlog Groom's per-run raw digest markdown.
