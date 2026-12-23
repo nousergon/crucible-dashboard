@@ -3,8 +3,7 @@
 Covers ``list_groom_run_keys_since`` (s3_loader), the live open-PR-by-class
 census (``pr_merge_loader.classify_open_pr`` / ``load_open_prs_by_class``),
 and the nav-registration contract (host_system_health.py must register
-``54_PR_Pipeline.py``). Mirrors ``test_backlog_groom_page.py`` /
-``test_merged_prs_page.py``: streamlit is mocked (cache_data -> passthrough)
+``54_PR_Pipeline.py``). Mirrors ``test_backlog_groom_page.py``: streamlit is mocked (cache_data -> passthrough)
 and the page module itself is NOT imported (its module-level Streamlit calls
 need a live runtime) — page wiring is asserted against source text instead.
 """
