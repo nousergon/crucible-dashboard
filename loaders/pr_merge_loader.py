@@ -7,17 +7,13 @@ directly; this repo no longer reads ops/pr_merge_attribution.
 from __future__ import annotations
 
 import json
-import logging
 import os
 import subprocess
-import urllib.error
 import urllib.request
 from typing import Any
 
-
 from loaders.cache import cached
 
-logger = logging.getLogger(__name__)
 
 def _github_token() -> str | None:
     for name in ("FLOW_DOCTOR_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
@@ -58,7 +54,18 @@ def _github_graphql(query: str, variables: dict[str, Any] | None = None) -> dict
         raise RuntimeError(f"GitHub GraphQL error: {body['errors']}")
     return body["data"]
 
-
+# ---------------------------------------------------------------------------
+# Open-PR fleet census by pipeline class (config#2709 PR Pipeline page)
+# ---------------------------------------------------------------------------
+#
+# Mirrors ``scripts/pr_sweep_classify.py``'s own scope split (config#2570):
+# dependabot-authored and ``do-not-groom``-labeled PRs are excluded from that
+# classifier's scope entirely; any ``gate:*``-labeled PR is routed to the
+# separate ``gate_pr_actions.py`` pipeline instead. What's left — the
+# classifier's actual in-scope population — is this page's "groom-ready"
+# bucket. A PR that is none of the above (no gate label, not dependabot, not
+# do-not-groom, but also not authored/labeled in a way this heuristic
+# recognizes) falls to "other" rather than being silently mis-bucketed.
 _DO_NOT_GROOM_LABEL = "do-not-groom"
 
 
