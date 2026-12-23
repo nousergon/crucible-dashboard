@@ -2383,6 +2383,8 @@ publish_console_pages() {
     if ! krepis_supports_console_only; then
         echo "box_health: installed krepis has no console_only destination — sending ${#CONSOLE_PAGE_DKEY[@]} page(s) to the channel" >&2
         route=""
+        # The channel stands in for the console here too: no send class.
+        local BOX_HEALTH_CHANNEL_FALLBACK=1
     fi
     while [ "$i" -lt "${#CONSOLE_PAGE_DKEY[@]}" ]; do
         publish_page "${CONSOLE_PAGE_SEV[$i]}" "${CONSOLE_PAGE_WIN[$i]}" \
