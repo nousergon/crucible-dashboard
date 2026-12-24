@@ -4,8 +4,8 @@ name: deploy-marketing
 # push to main — the durable replacement for the CF git-integration, which was
 # observed silently NOT firing on merge (config#1317: nousergon.ai served stale
 # copy for a week after a merge because no CF build triggered). Deploy lives in
-# the repo (version-controlled, auditable) like infrastructure/deploy.yml, not
-# in a CF-dashboard webhook we can't see or test.
+# the repo (version-controlled, auditable), not in a CF-dashboard webhook we
+# can't see or test.
 #
 # Mapping (site dir -> Cloudflare Pages project -> domain):
 #   marketing-apex   -> nousergon-marketing -> nousergon.ai

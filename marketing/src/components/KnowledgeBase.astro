@@ -1,21 +1,16 @@
 ---
 /**
- * Public Knowledge Base panel — public-safe rollup of the RAG corpus.
+ * Public Knowledge Base panel — public-safe rollup of the v1 RAG corpus.
  *
- * Reads the build-time-committed mirror of `rag/manifest/latest.json`
- * (`../data/rag-manifest.json`), refreshed by the scheduled
- * `.github/workflows/refresh-rag-manifest.yml` workflow (config#908, per
- * Brian's 2026-07-17 operator ruling: a producer-side public-read copy
- * fetched at build time, not a build-time read of the private bucket via
- * injected AWS creds).
+ * Shows `../data/rag-manifest.json`, the last snapshot taken before the v1
+ * dashboard was retired. Nothing refreshes it.
  *
  * Renders only the aggregate fields the manifest schema (nousergon-data
  * rag/pipelines/emit_manifest.py, schema_version 1.1.0) is designed to
  * expose publicly: by-source document/chunk counts, embedding model +
  * dimension, ticker coverage rollup, last-ingest timestamp. Deliberately
  * excludes per-ticker doc lists, individual document titles, and chunk
- * content — those stay on the private dashboard per the disclosure
- * boundary in `~/Development/CLAUDE.md`.
+ * content.
  */
 import manifest from '../data/rag-manifest.json';
 
@@ -61,9 +56,9 @@ const lastIngest = manifest.ingestion.last_run_ts
     Knowledge base
   </h2>
   <p class="text-sm text-zinc-400 mb-5 leading-relaxed">
-    The RAG corpus the research agents read from &mdash; aggregate counts
-    only, refreshed each Saturday alongside the freshness pipeline. Per-ticker
-    document lists and chunk content stay private.
+    The RAG corpus the v1 research agents read from &mdash; aggregate counts
+    only, from the last snapshot. Per-ticker document lists and chunk content
+    stay private.
   </p>
 
   <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">

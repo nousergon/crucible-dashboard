@@ -3,4 +3,3 @@ repos:
     rev: v8.24.0
     hooks:
       - id: gitleaks
-        args: ['--baseline-path', '.gitleaksbaseline.json']

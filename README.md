@@ -1,60 +1,40 @@
-# alpha-engine-dashboard
+# Nous Ergon public sites
 
-> Part of [**Crucible**](https://nousergon.ai) — a [Nous Ergon](https://nousergon.ai) product: a harness for rigorous AI/ML experiments in finance, an equity research-and-trading system instrumented end-to-end. Repo and S3 names use the underlying project codename `alpha-engine`.
+The websites of [Nous Ergon](https://nousergon.ai) and its products: seven static [Astro](https://astro.build) sites and a [Hugo](https://gohugo.io) blog, served by Cloudflare Pages.
 
-[![Part of Crucible](https://img.shields.io/badge/Part_of-Crucible-1a73e8?style=flat-square)](https://nousergon.ai)
-[![Python](https://img.shields.io/badge/python-3.13+-blue?style=flat-square)](https://www.python.org/)
-[![Streamlit](https://img.shields.io/badge/Streamlit-1a73e8?style=flat-square)](https://streamlit.io/)
-[![Plotly](https://img.shields.io/badge/Plotly-1a73e8?style=flat-square)](https://plotly.com/)
-[![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-yellow?style=flat-square)](LICENSE)
-[![Phase 2 · Reliability](https://img.shields.io/badge/Phase_2-Reliability-e9c46a?style=flat-square)](https://github.com/nousergon/nousergon-docs#phase-trajectory)
+| Folder | Address | What it is |
+|---|---|---|
+| [`marketing-apex/`](marketing-apex/README.md) | [nousergon.ai](https://nousergon.ai) | Front page, about, retros |
+| `blog/` | [nousergon.ai/blog](https://nousergon.ai/blog/) | Blog; `marketing-apex` builds it into its own output. Its comments are this repository's Discussions |
+| [`marketing/`](marketing/README.md) | [crucible.nousergon.ai](https://crucible.nousergon.ai) | Crucible |
+| [`marketing-metron/`](marketing-metron/README.md) | [metron.nousergon.ai](https://metron.nousergon.ai) | Metron, with its waitlist |
+| [`marketing-vires/`](marketing-vires/README.md) | [vires.nousergon.ai](https://vires.nousergon.ai) | Vires, with its waitlist |
+| [`marketing-telos/`](marketing-telos/README.md) | [telos.nousergon.ai](https://telos.nousergon.ai) | Telos |
+| [`marketing-finance/`](marketing-finance/README.md) | [finance.nousergon.ai](https://finance.nousergon.ai) | The finance products |
+| [`marketing-dev/`](marketing-dev/README.md) | [dev.nousergon.ai](https://dev.nousergon.ai) | The developer tools |
 
-This repository serves the public live portfolio app and the modern Crucible dashboard. The root Streamlit app is retained as a reference for [Nous Ergon Console](https://console.nousergon.ai), which replaces it in production.
+## Work on a site
 
-> System overview, Step Function orchestration, and module relationships live in [`alpha-engine-docs`](https://github.com/nousergon/nousergon-docs). Code index lives in [`OVERVIEW.md`](OVERVIEW.md).
+Needs Node.js 22.
 
-## What this does
-
-- **Portfolio + alpha** — NAV vs SPY, daily / cumulative alpha, drawdown, position-level P&L attribution
-- **Signals + research** — daily signal table, rolling signal accuracy at 10d / 30d, per-ticker thesis timeline
-- **Predictor monitoring** — meta-ensemble predictions (UP / FLAT / DOWN), L2 IC trend, per-L1 component IC
-- **System health** — last-run timestamps for the three Step Functions (weekly, weekday, EOD), deploy cadence, test surface trend
-- **Execution evaluation** — fill quality, entry-trigger distribution, sizing decisions, intraday slippage
-- **LLM-as-judge eval quality** — rubric scores over time per agent
-- **Surfaces** — `marketing/` serves the marketing site, `live/` serves the public portfolio and `dash_api/` with `dash-web/` serves the modern Crucible dashboard.
-
-## Phase 2 measurement contribution
-
-The dashboard is the view layer for everything every other module measures — but it's deliberately a *view*, never a measurement layer. Every chart sources from an existing module's output (research.db, predictions JSON, eod_pnl.csv, backtest reports, judge eval artifacts); no metric is computed ad-hoc in dashboard loaders. If a metric you want isn't already produced upstream, ship it upstream first. This discipline keeps the dashboard's claims aligned with the system's actual measurement substrate.
-
-## Architecture
-
-```mermaid
-flowchart LR
-    S3[(S3 bucket<br/>alpha-engine-research)] --> Loaders[Loaders<br/>signal · trade · predictor · eval · health]
-    Loaders --> Charts[Plotly chart builders<br/>NAV · alpha · accuracy · IC · attribution]
-    Charts --> Pages[Streamlit pages<br/>Portfolio · Signals · Analysis · Health · Predictor · Execution · Eval]
-    Pages --> Live[live/<br/>live console]
-    Pages --> Reference[Legacy private dashboard source]
+```sh
+git submodule update --init   # the blog's theme
+cd marketing-apex
+npm ci
+npm run dev                   # http://localhost:4321
+npm run build                 # type check and build into dist/
+npm run lint
 ```
 
-TTL caching: 15 min for signals + trades, 1 hr for research + backtest. The public live app runs on EC2 at port 8502. The old private dashboard hostname redirects to Console.
+## Checks and deploy
 
-## Configuration
+- `marketing-ci.yml` builds and lints every site on each pull request.
+- `deploy-marketing.yml` deploys the changed sites on merge to `main`. Run it by hand to deploy all of them.
+- `waitlist-probe.yml` signs a test address up on the Metron and Vires waitlists every day and fails if that doesn't work.
 
-This repo is **public**. Bucket names + email recipients in `config.yaml` are gitignored locally; defaults live in `config.yaml.example`. Architecture and approach are public; specific values are private.
+`claude-assistant.yml` is not about the sites: other Nous Ergon repositories call it to answer `@claude` comments.
 
-## Sister repos
-
-| Module | Repo |
-|---|---|
-| Executor | [`alpha-engine`](https://github.com/nousergon/crucible-executor) |
-| Data | [`alpha-engine-data`](https://github.com/nousergon/nousergon-data) |
-| Research | [`alpha-engine-research`](https://github.com/nousergon/crucible-research) |
-| Predictor | [`alpha-engine-predictor`](https://github.com/nousergon/crucible-predictor) |
-| Backtester | [`alpha-engine-backtester`](https://github.com/nousergon/crucible-backtester) |
-| Library | [`alpha-engine-lib`](https://github.com/nousergon/nousergon-lib) |
-| Docs | [`alpha-engine-docs`](https://github.com/nousergon/nousergon-docs) |
+Until January 2027 this repository also held the read-only dashboard of the first version of Crucible. Its code is in the git history.
 
 ## License
 

@@ -1,38 +1,13 @@
 name: marketing-ci
 
-# Build + type-check + lint for the Astro static sites: marketing/ (the
-# Crucible product site, crucible.nousergon.ai) and marketing-apex/ (the
-# Nous Ergon lab landing, nousergon.ai — also builds the Hugo blog into
-# its public/). Path-scoped so changes outside the sites don't trigger this
-# workflow, and the Python-side dashboard CI doesn't run on site-only
-# changes either. Mirrors the "fail-loud" discipline from
-# ~/Development/CLAUDE.md item 3 — astro check treats type errors as hard
-# failures so they can't ship silently.
+# Build, type check and lint of the seven Astro sites; marketing-apex also builds the Hugo blog into its
+# public/. It runs on every pull request, without path filters, so that its jobs can be required checks:
+# a required check that a path filter skips never reports, and the pull request waits forever.
 
 on:
   pull_request:
-    paths:
-      - marketing/**
-      - marketing-apex/**
-      - marketing-metron/**
-      - marketing-vires/**
-      - marketing-finance/**
-      - marketing-dev/**
-      - marketing-telos/**
-      - blog/**
-      - .github/workflows/marketing-ci.yml
   push:
     branches: [main]
-    paths:
-      - marketing/**
-      - marketing-apex/**
-      - marketing-metron/**
-      - marketing-vires/**
-      - marketing-finance/**
-      - marketing-dev/**
-      - marketing-telos/**
-      - blog/**
-      - .github/workflows/marketing-ci.yml
   workflow_dispatch:
 
 permissions:

@@ -1,7 +1,0 @@
-# Accepted pip-audit advisories. Each one needs the owner's approval, a reason above it and an end date.
-# Format: <ID> until=YYYY-MM-DD. From that date (UTC) the audit fails on it again; a line without a date fails CI.
-
-# Pillow 13.0.0 (the newest release) crashes in ImageMath integer division. No fixed version exists yet.
-# Pillow is here only because Streamlit requires it; no installed package imports ImageMath.
-# Approved by the owner on 2026-12-22 for 14 days. Delete this when a fixed Pillow ships.
-CVE-2026-137940 until=2027-01-05

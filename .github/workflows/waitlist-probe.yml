@@ -30,8 +30,7 @@ name: waitlist-probe
 # Alerting: on a main-ref failure the shared notify-ci-failure workflow fires
 # (Telegram + Fleet CI Watch agent dispatch) — same path as post-merge CI reds,
 # so waitlist breakage flows into the standard overseer/alert-drain machinery.
-# The latest run on the Actions page is the "is it healthy right now" surface;
-# console tile follow-up tracked in alpha-engine-config.
+# The latest run on the Actions page is the "is it healthy right now" surface.
 
 on:
   schedule:
@@ -116,8 +115,7 @@ jobs:
           fi
           echo "redirect OK ($code -> $location)"
 
-  # Telegram + Fleet CI Watch dispatch, only for real (main-ref) probe failures —
-  # same gating convention as ci.yml's notify-main-failure.
+  # Telegram + Fleet CI Watch dispatch, only for real (main-ref) probe failures.
   notify-failure:
     needs: [probe, fitness-redirect]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
