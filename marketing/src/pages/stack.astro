@@ -60,7 +60,7 @@ const sections: StackSection[] = [
       },
       {
         name: 'Neon — serverless Postgres',
-        body: 'Shared records of the scheduled jobs. The database sleeps between runs, so idle hours cost nothing.',
+        body: 'Shared records of the scheduled jobs. The database suspends after a few minutes without a query, and compute billing pauses until the next one.',
       },
       {
         name: 'Polygon.io',
