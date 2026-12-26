@@ -45,7 +45,7 @@ DOC = {
         {"key": "deepseek", "label": "DeepSeek", "status": "error",
          "mtd_cost_usd": None, "projected_month_end_usd": None,
          "budget_usd": None, "pace": None, "quota": None, "note": None,
-         "error": "HTTP 500 from api.deepseek.com"},
+         "error": "HTTP 500 from the provider"},
         {"key": "neon", "label": "Neon Postgres", "status": "not_configured",
          "mtd_cost_usd": None, "projected_month_end_usd": None,
          "budget_usd": None, "pace": None, "quota": None, "note": None,
@@ -155,7 +155,7 @@ class TestTableRows:
         assert gh["Quota"] == "1,400/2,000 Actions minutes"
         assert gh["Pace"] == "🔴 over"
         ds = next(r for r in rows if r["Provider"] == "DeepSeek")
-        assert ds["Note"] == "HTTP 500 from api.deepseek.com"
+        assert ds["Note"] == "HTTP 500 from the provider"
         assert "_mtd_sort" not in rows[0]
 
     def test_error_rows(self):

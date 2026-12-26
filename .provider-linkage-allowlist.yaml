@@ -5,28 +5,6 @@
 # the retired .openrouter-allowlist.yaml (narrower schema, openrouter-only).
 schema_version: 1
 entries:
-  - path: infrastructure/systemd/resource-limits/budget.yaml
-    pattern: "deepseek:base_url"
-    reason: >-
-      Router-infra config describing the ANTHROPIC-WIRE/DeepSeek-wire tenant
-      of the shared multi-tenant egress proxy (I7681) -- the note explains
-      why a second systemd unit exists for the same host, it is not a call
-      site.
-      2026-11-29 source review (alpha-engine-config-I14829) found the URL
-      only in the budget's note describing the shared proxy topology.
-    expires: "2026-12-28"
-    tracking: alpha-engine-config-I9295
-  - path: tests/test_expenses_page.py
-    pattern: "deepseek:base_url"
-    reason: >-
-      Test fixture mocking the expense-collector's DeepSeek billing-error
-      message string ("HTTP 500 from api.deepseek.com") -- billing telemetry
-      display, not an LLM call site.
-      2026-11-29 source review (alpha-engine-config-I14829) found the URL
-      only in the test payload and its display assertion.
-    expires: "2026-12-28"
-    tracking: alpha-engine-config-I9295
-
   # -- `dist` class, enforcement flip (alpha-engine-config-I10225) --
 
   # The `requirements.in` entry that sat here cleared `krepis[openai]>=...`
