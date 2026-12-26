@@ -52,19 +52,15 @@ const sections: StackSection[] = [
     ],
   },
   {
-    heading: 'Data & retrieval',
+    heading: 'Data',
     entries: [
       {
         name: 'ArcticDB (over parquet on S3)',
         body: 'Feature store for ~50 features × ~900 tickers × 10y. Migration was driven by a real performance bottleneck: per-feature parquet scans on S3 were slow on the read side and OOMed c5.large training instances. ArcticDB\'s symbol-keyed range queries pull only the slice each consumer needs.',
       },
       {
-        name: 'Neon — serverless Postgres + pgvector',
-        body: 'RAG corpus for SEC filings, 8-Ks, earnings transcripts, and rolling investment theses. HNSW indexing for fast vector search; serverless tier means no idle compute cost when the weekly research run isn\'t firing.',
-      },
-      {
-        name: 'Voyage `voyage-3-lite`',
-        body: '512-dimensional embeddings tuned for financial-domain text. Cheaper than OpenAI\'s `text-embedding-3-*` tier with better fit on the SEC-filing corpus the qual agents retrieve over.',
+        name: 'Neon — serverless Postgres',
+        body: 'Shared records of the scheduled jobs. The database sleeps between runs, so idle hours cost nothing.',
       },
       {
         name: 'Polygon.io',
