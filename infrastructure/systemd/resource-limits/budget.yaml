@@ -733,7 +733,7 @@ services:
       The ANTHROPIC-WIRE tenant of the egress proxy, added 2026-08-18
       (alpha-engine-config-I7681). Same binary and same launcher shape as
       llm-egress-proxy.service above; a SECOND process because the port is the
-      wire selector -- both wires terminate at api.deepseek.com, the
+      wire selector -- both wires terminate at the DeepSeek API host, the
       multi-tenant route table is keyed on upstream HOST, and the per-request
       selector (X-Upstream-Host) carries no wire, so one process cannot hold
       two path prefixes for one host.
