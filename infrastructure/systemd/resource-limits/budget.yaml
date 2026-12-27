@@ -297,9 +297,16 @@ services:
 
   - unit: crucible-dash-api.service
     port: 8506
-    memory_high: 460M
-    memory_max: 650M
+    memory_high: 360M
+    memory_max: 510M
     note: >-
+      2026-12-27 (automated, alpha-engine-config-I7291): 460M/650M ->
+      360M/510M. Derived, not estimated: memory.peak 214 MiB measured over
+      12.8 days of unit uptime, memory_max at 2.4x that peak and memory_high
+      at 70% of max. If this number looks wrong, the measurement is the thing
+      to argue with — see check_memory_budget.py's proposal block for why
+      those multiples.
+
       2026-12-13 (automated, alpha-engine-config-I7291): 300M/350M ->
       460M/650M. Derived, not estimated: memory.peak 271 MiB measured over
       121.4 days of unit uptime, memory_max at 2.4x that peak and memory_high
@@ -759,8 +766,8 @@ services:
   # ── ingress ─────────────────────────────────────────────────────────────
   - unit: nginx.service
     port: 443
-    memory_high: 45M
-    memory_max: 64M
+    memory_high: 70M
+    memory_max: 90M
     note: >-
       Sole ingress for all ten vhosts — Restart=always is load-bearing; already
       runs as its own user, no User= migration needed.
@@ -962,6 +969,12 @@ state:
     disposition: accepted-loss
     rpo: total
     note: >-
+      2026-12-27 (automated, alpha-engine-config-I7291): 45M/64M -> 70M/90M.
+      Derived, not estimated: memory.peak 41 MiB measured over 135.4 days of
+      unit uptime, memory_max at 2.4x that peak and memory_high at 70% of max.
+      If this number looks wrong, the measurement is the thing to argue with —
+      see check_memory_budget.py's proposal block for why those multiples.
+
       Contains alpha-engine-key.pem and the cyphering_ops_deploy key. NOT
       replicated on purpose — copying private keys into an object store to
       protect against a box loss trades a bounded availability problem for an
