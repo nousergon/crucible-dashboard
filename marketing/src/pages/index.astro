@@ -19,7 +19,6 @@ import {
   type StatusTone,
   TRADER,
   TRADER_SOURCE,
-  V1_RECORD,
   type VerdictTone,
 } from '../data/v2-evidence';
 
@@ -115,15 +114,7 @@ const STATUS_STYLE: Record<StatusTone, string> = {
         before it, which is not met yet.
       </p>
       <p class="text-sm text-zinc-300 leading-relaxed mt-2">
-        A public v2 view is not published yet, so
-        <a
-          class="text-sky-400 hover:text-sky-300 transition"
-          href={V1_RECORD.href}
-          target="_blank"
-          rel="noopener noreferrer">the live dashboard</a
-        >
-        still shows the <em>v1</em> promotion record (most recent
-        decision {V1_RECORD.lastDecisionObserved}, observed {V1_RECORD.observed}).
+        A public v2 view is not published yet. The v1 dashboard was retired in January 2027.
       </p>
       <p class="text-[11px] text-zinc-500 mt-2">
         Sources: <a class="hover:text-zinc-300 underline" href={TRADER_SOURCE.href}>{TRADER_SOURCE.label}</a>

@@ -99,13 +99,6 @@ export const INTEGRITY: { layer: string; status: string; tone: StatusTone }[] = 
   { layer: 'Execution shortfall', status: 'WATCH', tone: 'watch' },
 ];
 
-/** The v1 promotion record /live still renders, and its most recent decision date. */
-export const V1_RECORD = {
-  href: '/live',
-  lastDecisionObserved: '2026-10-23',
-  observed: '2026-11-01',
-} as const;
-
 /** Dated history the page states in the past tense. */
 export const HISTORY = {
   sixTeamRetired: '2026-07-12',
@@ -174,7 +167,7 @@ export const PLAN_SOURCE: Source = {
 /** Planned, not live. Each line names the phase of the rebuild plan it belongs to. */
 export const PLANNED: { what: string; when: string }[] = [
   {
-    what: 'A public v2 view, replacing the v1 record at /live.',
+    what: 'A public v2 view.',
     when: 'not yet dated',
   },
   {
