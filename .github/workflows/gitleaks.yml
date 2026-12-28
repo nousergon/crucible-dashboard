@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   gitleaks:
-    uses: nousergon/nousergon-lib/.github/workflows/gitleaks-scan.yml@538570f7df99b1c5b5173358881ac0c00f4b1c8f  # v0.124.459
+    uses: nousergon/nousergon-lib/.github/workflows/gitleaks-scan.yml@025333371d7599361da65e36d4bbf7e12b989432 # v0.124.524
     with:
       publication: true  # Refuses private references and account ids in the lines that a pull request adds.
     secrets: inherit
