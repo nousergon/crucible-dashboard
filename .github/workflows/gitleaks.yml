@@ -4,6 +4,8 @@ name: Gitleaks scan
 # there, not here: nousergon/nousergon-lib/.github/workflows/gitleaks-scan.yml
 
 on:
+  # Before the merge: what a public repository's main holds can't be taken back.
+  pull_request:
   push:
     branches: [main]
   schedule:
@@ -19,5 +21,7 @@ permissions:
 
 jobs:
   gitleaks:
-    uses: nousergon/nousergon-lib/.github/workflows/gitleaks-scan.yml@4219e541913c802ba5c93516ac664e55ed5cd8d9  # main — retry the gitleaks download (alpha-engine-config-I7083/I7069)
+    uses: nousergon/nousergon-lib/.github/workflows/gitleaks-scan.yml@538570f7df99b1c5b5173358881ac0c00f4b1c8f  # v0.124.459
+    with:
+      publication: true  # Refuses private references and account ids in the lines that a pull request adds.
     secrets: inherit

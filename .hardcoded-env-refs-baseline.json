@@ -20,10 +20,6 @@
     ".github/workflows/propose-memory-caps.yml": {
       "account": 2
     },
-    ".github/workflows/refresh-rag-manifest.yml": {
-      "account": 2,
-      "bucket": 3
-    },
     "components/process_archive.py": {
       "bucket": 1
     },
