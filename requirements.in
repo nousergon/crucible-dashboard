@@ -9,7 +9,7 @@ pandas>=2.0
 # same reason, as nousergon-data#2128 and Brian's ruling #25 (2026-10-14:
 # hold pyarrow <26). Lift it only in the same change that removes the spot
 # boxes' numpy<2 pins (alpha-engine-config-I12318).
-pyarrow>=25.0.1,<26
+pyarrow>=26.0.1,<27
 plotly>=5.18
 # setuptools floor for PYSEC-2026-3447 (newly disclosed; CI's pip-audit gate
 # started failing 2026-07-14 against the default 79.0.1 bundled by the
